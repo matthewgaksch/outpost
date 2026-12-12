@@ -7,6 +7,9 @@ updates:
     directory: /web
     schedule: {interval: weekly}
   - package-ecosystem: docker
+    ignore:
+      - dependency-name: node
+        versions: ["25.x"]
     directory: /
     schedule: {interval: weekly}
   - package-ecosystem: github-actions
