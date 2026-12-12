@@ -7,7 +7,8 @@ $ast = [Management.Automation.Language.Parser]::ParseFile(
 if ($errors) { throw ($errors -join [Environment]::NewLine) }
 foreach ($node in $ast.EndBlock.Statements) {
     if ($node -is [Management.Automation.Language.FunctionDefinitionAst] -and
-        $node.Name -in 'Get-OutpostInstallPorts','Test-OutpostPort','Find-OutpostPort','Resolve-OutpostPorts') {
+        $node.Name -in 'Get-OutpostInstallPorts','Test-OutpostPort','Find-OutpostPort','Resolve-OutpostPorts',
+            'Get-DockerDesktop','Assert-OrdinaryPath','Assert-ProgramDirectory') {
         . ([scriptblock]::Create($node.Extent.Text))
     }
 }
@@ -58,3 +59,28 @@ function Test-OutpostPort([int]$Number) { return $Number -notin 8080,8081,2022,2
 Assert-Pair (Resolve-OutpostPorts 8080 2022 @() $false $true) '8082,2024'
 Assert-Pair (Resolve-OutpostPorts 8080 2022 @(8080,2022) $true $false) '8080,2022'
 Write-Host 'Windows port tests passed'
+
+# Isolate dependency checks from the runner's actual Docker configuration.
+& {
+    function Get-Command {
+        if ($case -ne 'missing') { return @{Source='MockDocker'} }
+    }
+    function MockDocker { if ($case -eq 'windows') { return 'windows' } }
+    function Invoke-Docker {
+        if ($case -in 'windows','offline') { throw 'No Linux engine' }
+        if ($args[0] -eq 'compose' -and $case -eq 'compose') { throw 'No Compose' }
+        if ($case -eq 'old') { return 'linux 25.0.0' }
+        return 'linux 29.0.0'
+    }
+    $expected = @{missing='Docker CLI not found*'; offline='Docker Desktop is not ready*'
+        windows='Switch Docker Desktop*'; old='Update Docker Desktop*'; compose='Docker Compose is unavailable*'}
+    foreach ($case in $expected.Keys) {
+        try {
+            Get-DockerDesktop -Installing | Out-Null
+            throw "Should have rejected $case"
+        } catch { if ($_.Exception.Message -notlike $expected[$case]) { throw } }
+    }
+    $case = 'ready'
+    if ((Get-DockerDesktop -Installing).Source -ne 'MockDocker') { throw 'Ready Docker rejected' }
+}
+Write-Host 'Docker checks passed'

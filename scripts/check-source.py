@@ -1,4 +1,5 @@
 """Check the Git index without printing potentially sensitive file contents."""
+import hashlib
 import re
 import subprocess
 import sys
@@ -22,12 +23,22 @@ def git(*args):
     return subprocess.check_output(["git", *args])
 
 
+# Permit only the reviewed Windows resources, not arbitrary binary files.
+icons = {
+    "scripts/windows/outpost.ico": "f64667d7cd4b40e5a5fe587f1258bfdad9b7ffc3af670233d8443b78b2b16142",
+    "scripts/windows/setup.ico": "b5576aa0ddbee1d76e7896186018816ad8d03be5fad622ea751102748f4ad4d1",
+}
 errors = 0
 entries = git("ls-files", "--stage", "-z").split(b"\0")[:-1]
 for entry in entries:
     meta, raw = entry.split(b"\t", 1)
     mode, oid, stage = meta.decode().split()
     path = raw.decode()
+    if path in icons and mode == "100644" and stage == "0":
+        if hashlib.sha256(git("cat-file", "blob", oid)).hexdigest() != icons[path]:
+            print(f"Review changed icon: {path!r}")
+            errors += 1
+        continue
     if mode not in ("100644", "100755") or stage != "0" or not allowed.fullmatch(path):
         print(f"Review unexpected file or mode: {path!r}")
         errors += 1

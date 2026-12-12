@@ -1,7 +1,7 @@
 #Requires -Version 5.1
 [CmdletBinding()]
 param(
-    [ValidateSet('Install', 'Uninstall', 'Start', 'Stop', 'Status', 'Logs', 'Open')]
+    [ValidateSet('Install', 'Uninstall', 'Start', 'Stop', 'Status', 'Logs', 'Open', 'SetupInfo', 'CheckDocker')]
     [string]$Action = 'Install',
     [ValidateRange(1024, 65535)]
     [int]$Port = 8080,
@@ -10,20 +10,25 @@ param(
     [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9./:@_-]*$')]
     [string]$Image = 'ghcr.io/matthewgaksch/outpost:latest',
     [switch]$Setup,
-    [switch]$PromptPorts
+    [switch]$PromptPorts,
+    [ValidateSet(0, 1)][int]$DesktopShortcut = 1,
+    [ValidateSet(0, 1)][int]$MenuShortcut = 1
 )
 
 $ErrorActionPreference = 'Stop'
 $localData = [Environment]::GetFolderPath('LocalApplicationData')
 $root = Join-Path $localData 'Gaksch\Outpost'
 $programRoot = Join-Path $localData 'Programs\Gaksch Outpost'
+$registration = Get-ItemProperty -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Gaksch Outpost' -ErrorAction SilentlyContinue
+if ($registration.InstallLocation) { $programRoot = $registration.InstallLocation }
 $compose = Join-Path $root 'compose.yml'
 $settingsFile = Join-Path $root '.env'
 $installScript = Join-Path $root 'outpost.ps1'
 $project = 'gaksch-outpost-windows'
 $volume = "$project-data"
 $appName = 'Gaksch Outpost'
-$shortcutCommand = "-NoProfile -WindowStyle Hidden -ExecutionPolicy RemoteSigned -File ""$installScript"" -Action Open"
+$launcher = if ($Setup -or $registration.InstallLocation) { Join-Path $programRoot 'outpost.ps1' } else { $installScript }
+$shortcutCommand = "-NoProfile -WindowStyle Hidden -ExecutionPolicy RemoteSigned -File ""$launcher"" -Action Open"
 
 function Assert-OrdinaryPath($file, [switch]$Directory) {
     $item = Get-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
@@ -36,6 +41,42 @@ function Assert-OrdinaryPath($file, [switch]$Directory) {
 function Invoke-Docker {
     & $docker.Source --context desktop-linux @args
     if ($LASTEXITCODE -ne 0) { throw "Docker failed with exit code $LASTEXITCODE." }
+}
+
+function Get-DockerDesktop([switch]$Installing) {
+    $docker = Get-Command docker.exe -CommandType Application -ErrorAction SilentlyContinue
+    if (-not $docker) {
+        throw 'Docker CLI not found. Install Docker Desktop with the WSL 2 backend, then reopen Setup.'
+    }
+    try {
+        $engine = Invoke-Docker version --format '{{.Server.Os}} {{.Server.Version}}' 2>$null
+    } catch {
+        # The Linux context can be offline when Desktop is serving Windows containers.
+        $mode = $null
+        try { $mode = & $docker.Source --context desktop-windows version --format '{{.Server.Os}}' 2>$null } catch {}
+        if ($mode -eq 'windows') { throw 'Switch Docker Desktop to Linux containers, then retry.' }
+        throw 'Docker Desktop is not ready. Start Docker Desktop in Linux containers mode, wait for the engine to start, then retry.'
+    }
+    if ($engine -notmatch '^linux (\d+)\.') { throw 'Switch Docker Desktop to Linux containers, then retry.' }
+    if ($Installing -and [int]$Matches[1] -lt 26) {
+        throw 'Update Docker Desktop to Docker Engine 26 or newer, then retry.'
+    }
+    if ($Installing) {
+        try { Invoke-Docker compose version --short 2>$null | Out-Null }
+        catch { throw 'Docker Compose is unavailable. Update or repair Docker Desktop, then retry.' }
+    }
+    return $docker
+}
+
+if ($Action -eq 'CheckDocker') {
+    try {
+        Get-DockerDesktop -Installing | Out-Null
+        Write-Output 'Docker Desktop is ready. Linux containers and Compose are available.'
+    } catch {
+        Write-Output $_.Exception.Message
+        exit 1
+    }
+    return
 }
 
 function Invoke-OutpostCompose {
@@ -163,40 +204,77 @@ function Resolve-OutpostPorts([int]$Panel, [int]$Sftp, [int[]]$Owned, [bool]$Exi
 
 function Update-OutpostShortcuts([switch]$Remove, [int]$PreviousPort, [int]$NewPort) {
     $desktop = [Environment]::GetFolderPath('DesktopDirectory')
+    $programs = [Environment]::GetFolderPath('Programs')
+    $targets = @("$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe",
+        "$env:SystemRoot\SysWOW64\WindowsPowerShell\v1.0\powershell.exe")
+    $legacy = "-NoProfile -WindowStyle Hidden -ExecutionPolicy RemoteSigned -File ""$installScript"" -Action Open"
     if ($desktop -and (Test-Path -LiteralPath $desktop)) {
         $link = Join-Path $desktop "$appName.url"
         $item = Get-Item -LiteralPath $link -Force -ErrorAction SilentlyContinue
         $expected = "[InternetShortcut]" + [Environment]::NewLine + "URL=http://127.0.0.1:$PreviousPort"
         $owned = $item -and -not ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -and
             -not $item.PSIsContainer -and [IO.File]::ReadAllText($link).TrimEnd() -ceq $expected
-        if ($Remove) {
+        if ($Remove -or $Setup) {
             if ($owned) { Remove-Item -LiteralPath $link }
-        } elseif (-not $item -or $owned) {
+        } elseif (-not $registration -and (-not $item -or $owned)) {
             @('[InternetShortcut]', "URL=http://127.0.0.1:$NewPort") |
                 Set-Content -LiteralPath $link -Encoding ascii
         }
     }
-
-    if ($Setup -or $Remove) {
-        $programs = [Environment]::GetFolderPath('Programs')
-        if (-not $programs -or -not (Test-Path -LiteralPath $programs)) { return }
-        $link = Join-Path $programs "$appName.lnk"
+    if (-not ($Setup -or $Remove)) { return }
+    $shell = New-Object -ComObject WScript.Shell
+    foreach ($choice in @(@{Path=$desktop; Enabled=$DesktopShortcut}, @{Path=$programs; Enabled=$MenuShortcut})) {
+        if (-not $choice.Path -or -not (Test-Path -LiteralPath $choice.Path)) { continue }
+        $link = Join-Path $choice.Path "$appName.lnk"
         $item = Get-Item -LiteralPath $link -Force -ErrorAction SilentlyContinue
-        if ($item -and ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint))) { return }
-        if ($Remove -and -not $item) { return }
-        $shell = New-Object -ComObject WScript.Shell
+        if ($item -and ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint))) { continue }
         $shortcut = $shell.CreateShortcut($link)
-        $targets = @("$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe",
-            "$env:SystemRoot\SysWOW64\WindowsPowerShell\v1.0\powershell.exe")
-        $owned = $item -and $shortcut.TargetPath -in $targets -and $shortcut.Arguments -ceq $shortcutCommand
-        if ($Remove) {
+        $owned = $item -and $shortcut.TargetPath -in $targets -and $shortcut.Arguments -cin @($shortcutCommand, $legacy)
+        if ($Remove -or -not $choice.Enabled) {
             if ($owned) { Remove-Item -LiteralPath $link }
         } elseif (-not $item -or $owned) {
             $shortcut.TargetPath = $targets[0]
             $shortcut.Arguments = $shortcutCommand
+            $shortcut.IconLocation = "$programRoot\outpost.ico,0"
+            $shortcut.Description = 'Open Gaksch Outpost'
             $shortcut.Save()
         }
     }
+}
+
+function Assert-ProgramDirectory {
+    $dir = $env:OUTPOST_SETUP_DIRECTORY
+    if (-not $dir -or $dir -notmatch '^[a-zA-Z]:\\.' -or $dir -match '[*"<>?|/]|[. ](\\|$)' -or
+        $dir.Substring(2).Contains(':') -or [IO.Path]::GetFullPath($dir) -ne $dir -or $dir.Length -gt 220) {
+        throw 'Select a local application folder with a shorter, absolute path.'
+    }
+    if ($dir -eq $root -or $dir.StartsWith("$root\", [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'Select a folder outside the saved Outpost settings directory.'
+    }
+    for ($part = [IO.DirectoryInfo]::new($dir); $part; $part = $part.Parent) {
+        Assert-OrdinaryPath $part.FullName -Directory
+    }
+    if ($registration) {
+        if ($dir -ne $programRoot -or $registration.UninstallString -ne ('"' + $dir + '\Uninstall.exe"')) {
+            throw 'The registered installation folder does not match. Reinstall in the original folder.'
+        }
+    } elseif ($Action -eq 'Uninstall' -or ((Test-Path -LiteralPath $dir) -and
+        (Get-ChildItem -LiteralPath $dir -Force | Select-Object -First 1))) {
+        throw 'Choose a new or empty application folder.'
+    }
+    foreach ($name in @('LICENSE', 'NOTICE', 'Uninstall.exe', 'outpost.ico', 'outpost.ps1')) {
+        Assert-OrdinaryPath (Join-Path $dir $name)
+    }
+    return $dir
+}
+
+if ($Action -eq 'SetupInfo') {
+    if (-not $Setup) { throw 'SetupInfo is reserved for Windows Setup.' }
+    $saved = Get-OutpostSettings
+    $exists = (Test-Path -LiteralPath $settingsFile) -or (Test-Path -LiteralPath $compose)
+    $web, $sftp = Get-OutpostInstallPorts $saved @{} $exists
+    @('[Ports]', "Web=$web", "Sftp=$sftp") | Set-Content -LiteralPath (Join-Path $PSScriptRoot 'ports.ini') -Encoding ascii
+    return
 }
 
 if ($Action -ne 'Install' -and ($PSBoundParameters.ContainsKey('Port') -or
@@ -204,16 +282,14 @@ if ($Action -ne 'Install' -and ($PSBoundParameters.ContainsKey('Port') -or
     throw 'Specify ports or an image with -Action Install.'
 }
 
-# Setup uses fixed per-user paths. Refuse to traverse junctions or replace linked files.
+# Settings stay at a stable per-user path even when the launcher folder changes.
 Assert-OrdinaryPath (Split-Path -Parent $root) -Directory
 Assert-OrdinaryPath $root -Directory
 foreach ($file in @($compose, $settingsFile, $installScript)) { Assert-OrdinaryPath $file }
 if ($Setup) {
-    Assert-OrdinaryPath (Split-Path -Parent $programRoot) -Directory
-    Assert-OrdinaryPath $programRoot -Directory
-    foreach ($name in @('LICENSE', 'NOTICE', 'Uninstall.exe')) {
-        Assert-OrdinaryPath (Join-Path $programRoot $name)
-    }
+    $programRoot = Assert-ProgramDirectory
+    $launcher = Join-Path $programRoot 'outpost.ps1'
+    $shortcutCommand = "-NoProfile -WindowStyle Hidden -ExecutionPolicy RemoteSigned -File ""$launcher"" -Action Open"
 }
 
 $lock = [Threading.Mutex]::new($false, "Global\$project")
@@ -252,17 +328,7 @@ try {
         }
     }
 
-    $docker = Get-Command docker.exe -CommandType Application -ErrorAction SilentlyContinue
-    if (-not $docker) { throw 'Install Docker Desktop for Windows, then try again.' }
-    try {
-        $engine = Invoke-Docker version --format '{{.Server.Os}} {{.Server.Version}}'
-    } catch {
-        throw 'Start Docker Desktop in Linux containers mode, wait until its engine is ready, then try again.'
-    }
-    if ($engine -notmatch '^linux (\d+)\.') { throw 'Switch Docker Desktop to Linux containers mode.' }
-    if ($Action -in 'Install', 'Start' -and [int]$Matches[1] -lt 26) {
-        throw 'Update Docker Desktop to an engine version of 26 or newer.'
-    }
+    $docker = Get-DockerDesktop -Installing:($Action -in 'Install','Start')
 
     if ($Action -eq 'Uninstall') {
         Remove-OutpostContainer
@@ -302,6 +368,12 @@ try {
             if (-not $selection) { exit 2 }
             $Port, $SftpPort = $selection
             $url = "http://127.0.0.1:$Port"
+            if ($Setup) {
+                [void][IO.Directory]::CreateDirectory($programRoot)
+                $probe = Join-Path $programRoot ([IO.Path]::GetRandomFileName())
+                [IO.File]::Open($probe, 'CreateNew', 'Write', 'None').Dispose()
+                [IO.File]::Delete($probe)
+            }
             & $docker.Source --context desktop-linux image inspect $Image *> $null
             if ($LASTEXITCODE -ne 0 -or $Image -eq 'ghcr.io/matthewgaksch/outpost:latest') {
                 Invoke-Docker pull $Image
@@ -373,6 +445,10 @@ volumes:
 
             if ($PSCommandPath -ne $installScript) {
                 Copy-Item -LiteralPath $PSCommandPath -Destination $installScript -Force
+            }
+            if ($Setup) {
+                Copy-Item -LiteralPath $PSCommandPath -Destination $launcher -Force
+                Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'outpost.ico') -Destination $programRoot -Force
             }
             Update-OutpostShortcuts -PreviousPort $savedPort -NewPort $Port
             Write-Host "Outpost is ready at $url (SFTP: 127.0.0.1:$SftpPort)"

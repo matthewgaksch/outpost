@@ -36,8 +36,8 @@ code from Valheim's testing instructions in **Public Test access code**.
 ### Windows (Docker Desktop)
 
 1. Install [Docker Desktop for Windows](https://docs.docker.com/desktop/setup/install/windows-install/) with the WSL 2 backend. Open Docker Desktop in Linux containers mode and wait for its engine to start.
-2. Download `outpost-windows-setup.exe` from [Outpost Releases](https://github.com/matthewgaksch/outpost/releases) and run it. Setup installs for your Windows user and adds a **Gaksch Outpost** shortcut to the desktop and Start menu.
-3. Open **Gaksch Outpost** from the Start menu or visit [http://127.0.0.1:8080](http://127.0.0.1:8080) and create your admin account.
+2. Download `outpost-windows-setup.exe` from [Outpost Releases](https://github.com/matthewgaksch/outpost/releases) and run it. Choose the application folder, shortcuts and ports. Setup checks Docker Desktop before showing the final review. Click **Install** to apply the settings.
+3. Use your selected shortcut or visit [http://127.0.0.1:8080](http://127.0.0.1:8080) and create your admin account.
 
 New installations use TCP 8080 for the panel and 2022 for SFTP. If either is unavailable, Setup asks before using alternative ports. The shortcuts follow your selection. Updates keep existing ports.
 

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Windows Setup adds folder and shortcut choices, Docker readiness checks,
+  a review page and distinct launcher and installer icons.
 - Windows Setup now defaults to 8080 for the panel and 2022 for SFTP, offers
   alternatives before installation if either is busy, and preserves saved
   ports on updates and reinstalls.

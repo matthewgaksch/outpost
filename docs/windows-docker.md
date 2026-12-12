@@ -6,6 +6,25 @@ Install [Docker Desktop for Windows](https://docs.docker.com/desktop/setup/insta
 docker --context desktop-linux version --format '{{.Server.Os}} {{.Server.Version}}'
 ```
 
+## Install with Windows Setup
+
+Run the per-user installer and select a new or empty folder for the launcher,
+icon, license and uninstaller. The default is `%LOCALAPPDATA%\Programs\Gaksch Outpost`.
+Choose desktop and Start menu shortcuts independently and review the local ports.
+Setup checks Docker Desktop, its Linux engine and Compose before **Install**.
+If the engine is still starting, wait for it and choose **Retry**. Installing
+Docker Desktop itself may require reopening Setup to pick up the new PATH.
+
+Review the settings and optionally select **Open Outpost when Setup finishes**.
+Use **Back** to make changes or **Cancel** to leave without installing.
+Updates retain the registered folder and preselect your previous choices.
+To change the launcher folder, uninstall and reinstall. The settings and
+management script live under `%LOCALAPPDATA%\Gaksch\Outpost`. Server files and
+backups stay in Docker's `gaksch-outpost-windows-data` volume.
+
+To run only the Docker readiness check with the standalone script, use
+`.\install-windows.ps1 -Action CheckDocker`.
+
 ## Choosing ports
 
 New installations use TCP 8080 for the panel and 2022 for SFTP on 127.0.0.1.
