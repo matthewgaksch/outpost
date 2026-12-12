@@ -9,6 +9,7 @@ import type {
   InstalledModrinthItem,
   CrossplayPluginStatus,
   CrossplayPreview,
+  PregenStatus,
   InstalledModrinthResponse,
   MinecraftPlayersData,
   ModrinthSearchResponse,
@@ -240,6 +241,11 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ acknowledge_content_warning: acknowledgeContentWarning }),
     }),
+  getPregen: (id: string) => request<PregenStatus>(`/api/servers/${id}/pregen`),
+  startPregen: (id: string, body: { world: string; shape: string; center_x: number; center_z: number; radius: number }) =>
+    request<{ ok: boolean }>(`/api/servers/${id}/pregen/start`, { method: 'POST', body: JSON.stringify(body) }),
+  controlPregen: (id: string, action: 'pause' | 'continue' | 'cancel') =>
+    request<{ ok: boolean }>(`/api/servers/${id}/pregen/control`, { method: 'POST', body: JSON.stringify({ action }) }),
   switchSoftware: (id: string, variant: string, version: string) =>
     request<Server>(`/api/servers/${id}/software`, {
       method: 'POST',

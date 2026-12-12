@@ -222,6 +222,28 @@ export interface CrossplayPluginStatus {
   update_available: boolean;
 }
 
+export interface PregenTask {
+  state: string;
+  world: string;
+  shape: string;
+  center_x: number;
+  center_z: number;
+  radius: number;
+  percent: number;
+  processed?: number;
+  eta?: string;
+  rate?: number;
+  updated_at: string;
+}
+
+export interface PregenStatus {
+  supported: boolean;
+  reason?: string;
+  installed: boolean;
+  server_running: boolean;
+  task?: PregenTask;
+}
+
 export interface CrossplayPreview {
   eligible: boolean;
   reason?: string;

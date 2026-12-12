@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../../api';
 import { MinecraftQuickControls } from './MinecraftQuickControls';
+import { PregenPanel } from './PregenPanel';
 import { copyText } from '../../utils/clipboard';
 import type { MinecraftPlayersData, Server } from '../../types';
 import {
@@ -384,6 +385,7 @@ export function MinecraftToolsTab({
 
   return (
     <div className="space-y-5">
+      {isJava && <PregenPanel server={server} notify={notify} />}
       {/* Section 1: MOTD Designer + Server Icon */}
       <div className="grid grid-cols-1 xl:grid-cols-3 gap-5">
         {/* MOTD Designer */}

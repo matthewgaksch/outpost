@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Minecraft Java servers gained a Pre-generate Chunks panel (Minecraft Tools
+  tab) powered by Chunky: one-click install from Modrinth, world/shape/
+  center/radius selection with chunk estimates, and start, pause, resume, and
+  cancel controls with live progress.
+
 - Minecraft is now its own category at the top of the game picker, games are
   named Minecraft Java and Minecraft Bedrock, and Java + Bedrock cross-play
   (third in the category) can run on Paper or Fabric instead of Paper only.
