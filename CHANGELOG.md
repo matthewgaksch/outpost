@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- New servers no longer enable "Auto-start on boot" by default; it is an
+  explicit opt-in during creation (and can be changed later in Settings).
+
 - Minecraft servers have a new Players tab with server stats (total joined,
   online now, whitelisted, playtime, and deaths), a searchable joined-player
   roster with OP/whitelist/ban badges, and whitelist management. Java reads

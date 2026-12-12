@@ -150,7 +150,7 @@ export function CreateServerPage({
   const [maxBackups, setMaxBackups] = useState(0);
   const [maxBackupsInput, setMaxBackupsInput] = useState('0');
   const [startNow, setStartNow] = useState(true);
-  const [autoStart, setAutoStart] = useState(true);
+  const [autoStart, setAutoStart] = useState(false);
   const [autoUpdate, setAutoUpdate] = useState(false);
 
   const applyMemory = (val: number) => {
