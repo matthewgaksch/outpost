@@ -13,6 +13,7 @@
 !web/pnpm-workspace.yaml
 !web/tsconfig.json
 !web/vite.config.ts
+!web/public/**/*.svg
 !web/src/**/*.ts
 !web/src/**/*.tsx
 !web/src/**/*.css

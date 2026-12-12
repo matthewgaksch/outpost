@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The panel tab now shows the Gaksch Outpost icon as its browser favicon.
+
 - Windows Setup warns when the installed Gaksch Outpost version is newer than
   Setup and never downgrades during a silent install.
 

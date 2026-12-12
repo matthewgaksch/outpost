@@ -9,7 +9,7 @@ allowed = re.compile(
     r"docker-compose\.yml|go\.(?:mod|sum)|[A-Z_]+\.md|docs/[\w-]+\.md|"
     r"\.github/(?:dependabot\.yml|pull_request_template\.md|(?:workflows|ISSUE_TEMPLATE)/[\w-]+\.yml)|"
     r"(?:cmd|internal)/[\w/-]+\.go|scripts/(?:windows/(?:outpost\.nsi|Tray\.cs)|[\w-]+\.(?:sh|ps1|py))|"
-    r"web/(?:embed\.go|index\.html|package\.json|pnpm-(?:lock|workspace)\.yaml|"
+    r"web/(?:embed\.go|index\.html|public/favicon\.svg|package\.json|pnpm-(?:lock|workspace)\.yaml|"
     r"tsconfig\.json|vite\.config\.ts|src/[\w./-]+\.(?:tsx?|css)))"
 )
 private = re.compile(
