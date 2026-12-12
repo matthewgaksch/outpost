@@ -17,7 +17,7 @@ COPY . .
 COPY --from=ui-builder /src/web/dist ./web/dist
 RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X github.com/matthewgaksch/outpost/internal/config.Version=${VERSION} -X github.com/matthewgaksch/outpost/internal/config.Commit=${COMMIT} -X github.com/matthewgaksch/outpost/internal/config.BuildAt=${BUILD_AT}" -o /out/outpost ./cmd/outpost
 
-FROM alpine:3.24
+FROM alpine:3.25
 LABEL org.opencontainers.image.licenses="Apache-2.0"
 RUN apk add --no-cache ca-certificates tzdata
 WORKDIR /app
