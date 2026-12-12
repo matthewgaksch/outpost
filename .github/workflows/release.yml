@@ -63,12 +63,29 @@ jobs:
         shell: powershell
         run: .\scripts\test-windows-ports.ps1
 
+      - name: Build and test the Windows tray
+        shell: powershell
+        run: |
+          .\scripts\build-tray.ps1
+          .\scripts\test-windows-tray.ps1
+      - uses: actions/upload-artifact@v7
+        with:
+          name: outpost-tray
+          path: scripts/windows/OutpostTray.exe
+          if-no-files-found: error
+
   windows-installer:
+    needs: windows-ports
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: outpost-tray
+          path: scripts/windows
 
       - name: Install NSIS compiler
         run: |

@@ -32,6 +32,8 @@ Var WebField
 Var SftpField
 Var DesktopField
 Var MenuField
+Var ShowTray
+Var TrayField
 Var LaunchField
 Var Launch
 Var Upgrade
@@ -77,6 +79,7 @@ Function .onInit
   StrCpy $DesktopChoice 1
   StrCpy $MenuChoice 1
   StrCpy $Launch 1
+  StrCpy $ShowTray 1
   StrCpy $StartAtLogin 1
   StrCpy $OpenAtLogin 0
   StrCpy $RestartOnFailure 1
@@ -87,6 +90,11 @@ Function .onInit
     ReadRegStr $INSTDIR HKCU "${UNINSTALL_KEY}" "InstallLocation"
     ${If} $INSTDIR == ""
       StrCpy $INSTDIR "$LOCALAPPDATA\Programs\Gaksch Outpost"
+    ${EndIf}
+    ClearErrors
+    ReadRegDWORD $0 HKCU "${UNINSTALL_KEY}" "ShowTray"
+    ${IfNot} ${Errors}
+      StrCpy $ShowTray $0
     ${EndIf}
     ClearErrors
     ReadRegDWORD $0 HKCU "${UNINSTALL_KEY}" "DesktopShortcut"
@@ -125,6 +133,7 @@ Function .onInit
   SetOutPath "$PLUGINSDIR"
   File "${__FILEDIR__}\..\install-windows.ps1"
   File "${__FILEDIR__}\outpost.ico"
+  File "${__FILEDIR__}\OutpostTray.exe"
   IfSilent ready
   nsExec::ExecToLog '"${POWERSHELL}" -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File "$PLUGINSDIR\install-windows.ps1" -Setup -Action SetupInfo'
   Pop $0
@@ -282,8 +291,11 @@ Function StartupPage
   ${NSD_CreateCheckbox} 0 78u 100% 14u "Restart Outpost after an unexpected failure"
   Pop $RestartField
   ${NSD_SetState} $RestartField $RestartOnFailure
-  ${NSD_CreateLabel} 12u 96u 94% 29u "Docker restarts the panel if it crashes. Individual game servers keep their own startup settings."
+  ${NSD_CreateLabel} 12u 94u 94% 22u "Docker restarts the panel if it crashes. Individual game servers keep their own startup settings."
   Pop $0
+  ${NSD_CreateCheckbox} 0 120u 100% 14u "Show the Outpost icon in the system tray"
+  Pop $TrayField
+  ${NSD_SetState} $TrayField $ShowTray
   nsDialogs::Show
 FunctionEnd
 
@@ -297,6 +309,7 @@ Function StartupChanged
 FunctionEnd
 
 Function StartupLeave
+  ${NSD_GetState} $TrayField $ShowTray
   ${NSD_GetState} $StartField $StartAtLogin
   ${NSD_GetState} $OpenField $OpenAtLogin
   ${NSD_GetState} $RestartField $RestartOnFailure
@@ -331,7 +344,11 @@ Function ReviewPage
   ${If} $RestartOnFailure == 1
     StrCpy $4 "On"
   ${EndIf}
-  ${NSD_CreateLabel} 0 96u 100% 24u "Startup: $3$\r$\nCrash recovery: $4"
+  StrCpy $5 "Off"
+  ${If} $ShowTray == 1
+    StrCpy $5 "On"
+  ${EndIf}
+  ${NSD_CreateLabel} 0 96u 100% 24u "Startup: $3$\r$\nCrash recovery: $4     System tray: $5"
   Pop $0
   ${NSD_CreateCheckbox} 0 124u 100% 15u "Open Outpost when Setup finishes"
   Pop $LaunchField
@@ -374,6 +391,7 @@ Section "Install Outpost"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayIcon" "$INSTDIR\outpost.ico"
   WriteRegDWORD HKCU "${UNINSTALL_KEY}" "DesktopShortcut" $DesktopChoice
   WriteRegDWORD HKCU "${UNINSTALL_KEY}" "MenuShortcut" $MenuChoice
+  WriteRegDWORD HKCU "${UNINSTALL_KEY}" "ShowTray" $ShowTray
   WriteRegDWORD HKCU "${UNINSTALL_KEY}" "StartAtLogin" $StartAtLogin
   WriteRegDWORD HKCU "${UNINSTALL_KEY}" "OpenAtLogin" $OpenAtLogin
   WriteRegDWORD HKCU "${UNINSTALL_KEY}" "RestartOnFailure" $RestartOnFailure
@@ -385,6 +403,9 @@ Section "Install Outpost"
   WriteRegDWORD HKCU "${UNINSTALL_KEY}" "NoRepair" 1
   ${If} $Launch == 1
     Exec '"${POWERSHELL}" -NoProfile -WindowStyle Hidden -ExecutionPolicy RemoteSigned -File "$INSTDIR\outpost.ps1" -Action Open'
+  ${ElseIf} $ShowTray == 1
+  ${AndIfNot} ${Silent}
+    Exec '"${POWERSHELL}" -NoProfile -WindowStyle Hidden -ExecutionPolicy RemoteSigned -File "$INSTDIR\outpost.ps1" -Action Tray'
   ${EndIf}
 SectionEnd
 
@@ -402,6 +423,7 @@ Section "Uninstall"
     Abort "Outpost uninstall failed ($0)."
   ${EndIf}
   ClearErrors
+  Delete "$INSTDIR\OutpostTray.exe"
   Delete "$INSTDIR\outpost.ico"
   Delete "$INSTDIR\outpost.ps1"
   Delete "$INSTDIR\LICENSE"

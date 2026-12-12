@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Windows Setup includes an optional system tray app with panel and Docker
+  status, dashboard access, panel controls and public release notifications.
+
 - Windows Setup checks Docker on the welcome page and adds per-user sign-in,
   dashboard launch and panel recovery preferences.
 - Windows Setup adds folder and shortcut choices,

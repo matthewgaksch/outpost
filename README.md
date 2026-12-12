@@ -41,6 +41,8 @@ code from Valheim's testing instructions in **Public Test access code**.
 
 New installations use TCP 8080 for the panel and 2022 for SFTP. If either is unavailable, Setup asks before using alternative ports. The shortcuts follow your selection. Updates keep existing ports.
 
+The optional [Windows tray icon](docs/windows-docker.md#system-tray) shows panel and Docker status. Double-click to open the dashboard or right-click for panel controls and update checks.
+
 To update, run the Setup executable from the newer release. Docker Desktop must be running while Outpost and its game servers are in use. The named Docker volume `gaksch-outpost-windows-data` stores the panel database, worlds, and backups across updates and uninstalls.
 
 For unattended or manual installs, see the [Windows Docker guide](docs/windows-docker.md).

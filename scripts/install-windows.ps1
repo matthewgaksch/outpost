@@ -1,7 +1,7 @@
 #Requires -Version 5.1
 [CmdletBinding()]
 param(
-    [ValidateSet('Install', 'Uninstall', 'Start', 'Stop', 'Status', 'Logs', 'Open', 'SignIn', 'SetupInfo', 'CheckDocker')]
+    [ValidateSet('Install', 'Uninstall', 'Start', 'Stop', 'Status', 'Logs', 'Open', 'SignIn', 'Tray', 'PanelStart', 'Restart', 'SetupInfo', 'CheckDocker')]
     [string]$Action = 'Install',
     [ValidateRange(1024, 65535)]
     [int]$Port = 8080,
@@ -204,6 +204,37 @@ function Resolve-OutpostPorts([int]$Panel, [int]$Sftp, [int[]]$Owned, [bool]$Exi
     return $Panel, $Sftp
 }
 
+function Start-OutpostTray {
+    $exe = Join-Path $programRoot 'OutpostTray.exe'
+    if ($registration.ShowTray -ne 1 -or -not (Test-Path -LiteralPath $exe)) { return }
+    Assert-OrdinaryPath $exe
+    $version = [string]$registration.DisplayVersion
+    if ($version -notmatch '^[a-zA-Z0-9._+-]+$') { $version = '0.0.0' }
+    Start-Process -FilePath $exe -ArgumentList @("$Port", $version) -WorkingDirectory $programRoot
+}
+
+function Close-OutpostTray {
+    $exe = Join-Path $programRoot 'OutpostTray.exe'
+    if (-not (Test-Path -LiteralPath $exe)) { return }
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { $bytes = $sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($exe.ToUpperInvariant())) }
+    finally { $sha.Dispose() }
+    $name = 'Local\OutpostTray-' + [BitConverter]::ToString($bytes).Replace('-', '')
+    $signal = $null
+    if ([Threading.EventWaitHandle]::TryOpenExisting($name, [ref]$signal)) {
+        try { [void]$signal.Set() } finally { $signal.Dispose() }
+    }
+    # 32-bit Setup cannot reliably read a 64-bit process path. Wait for
+    # Windows to release this specific executable, even across sessions.
+    for ($i=0; $i -lt 50; $i++) {
+        try {
+            [IO.File]::Open($exe, 'Open', 'ReadWrite', 'None').Dispose()
+            return
+        } catch [IO.IOException] { Start-Sleep -Milliseconds 100 }
+    }
+    throw 'Exit the Outpost tray application and retry.'
+}
+
 function Get-OutpostRestartPolicy([bool]$Enabled, [bool]$AtLogin) {
     if (-not $Enabled) { return 'no' }
     if ($AtLogin) { return 'unless-stopped' }
@@ -294,7 +325,7 @@ function Assert-ProgramDirectory {
         (Get-ChildItem -LiteralPath $dir -Force | Select-Object -First 1))) {
         throw 'Choose a new or empty application folder.'
     }
-    foreach ($name in @('LICENSE', 'NOTICE', 'Uninstall.exe', 'outpost.ico', 'outpost.ps1')) {
+    foreach ($name in @('LICENSE', 'NOTICE', 'Uninstall.exe', 'outpost.ico', 'outpost.ps1', 'OutpostTray.exe')) {
         Assert-OrdinaryPath (Join-Path $dir $name)
     }
     return $dir
@@ -365,13 +396,18 @@ try {
         }
     }
 
-    if ($Action -in 'SignIn','Open') {
+    if ($Action -in 'SignIn','Open','Tray') {
+        Start-OutpostTray
+        if ($Action -eq 'Tray') { return }
+    }
+    if ($Action -in 'SignIn','Open','PanelStart') {
         $docker = Start-OutpostDesktop
     } else {
         $docker = Get-DockerDesktop -Installing:($Action -in 'Install','Start')
     }
 
     if ($Action -eq 'Uninstall') {
+        Close-OutpostTray
         Remove-OutpostContainer
         Update-OutpostShortcuts -Remove -PreviousPort $savedPort
         if (Test-Path -LiteralPath $installScript) { Remove-Item -LiteralPath $installScript }
@@ -381,13 +417,15 @@ try {
 
     $previousContainer = @(Get-OutpostContainer -RequireExclusive)
     if ($previousContainer.Count -gt 1) { throw 'Multiple panel containers found for this Outpost install.' }
-    if ($Action -in 'SignIn','Open') {
+    if ($Action -in 'SignIn','Open','PanelStart','Restart') {
         if ($previousContainer.Count -ne 1) { throw 'Outpost container is missing. Run Setup to repair it.' }
-        if ((Invoke-Docker container inspect --format '{{.State.Running}}' $previousContainer[0]) -ne 'true') {
+        if ($Action -eq 'Restart') {
+            Invoke-Docker container restart --timeout 30 $previousContainer[0] | Out-Null
+        } elseif ((Invoke-Docker container inspect --format '{{.State.Running}}' $previousContainer[0]) -ne 'true') {
             Invoke-Docker container start $previousContainer[0] | Out-Null
         }
         Wait-Outpost $url
-        if ($Action -eq 'Open' -or $registration.OpenAtLogin -eq 1) { Start-Process $url }
+        if ($Action -eq 'Open' -or ($Action -eq 'SignIn' -and $registration.OpenAtLogin -eq 1)) { Start-Process $url }
         return
     }
     switch ($Action) {
@@ -494,10 +532,12 @@ volumes:
                 throw
             }
 
+            if ($Setup) { Close-OutpostTray }
             if ($PSCommandPath -ne $installScript) {
                 Copy-Item -LiteralPath $PSCommandPath -Destination $installScript -Force
             }
             if ($Setup) {
+                Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'OutpostTray.exe') -Destination $programRoot -Force
                 Copy-Item -LiteralPath $PSCommandPath -Destination $launcher -Force
                 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'outpost.ico') -Destination $programRoot -Force
             }
@@ -510,7 +550,10 @@ volumes:
             Wait-Outpost $url
             Write-Host "Outpost is ready at $url (SFTP: 127.0.0.1:$SftpPort)"
         }
-        'Stop' { Invoke-OutpostCompose stop outpost }
+        'Stop' {
+            if ($previousContainer.Count -ne 1) { throw 'No verified Outpost panel found.' }
+            Invoke-Docker container stop --timeout 30 $previousContainer[0] | Out-Null
+        }
         'Status' {
             Invoke-OutpostCompose ps outpost
             Write-Host "Panel: $url"

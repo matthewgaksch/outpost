@@ -44,6 +44,31 @@ Desktop's own startup preferences and individual game server settings alone.
 Uninstall removes the Outpost Startup shortcut. Silent updates preserve these
 preferences without opening the browser.
 
+## System tray
+
+**Show the Outpost icon in the system tray** is on by default in Windows Setup.
+Look under the hidden icons arrow near the clock. The icon appears after
+interactive Setup and when you open the launcher. It also appears at sign-in
+if you enabled sign-in startup. Run Setup again to change this preference.
+
+Double-click the icon to open the dashboard. Right-click to check the local
+address, panel health and Docker connection. **Start panel** can start Docker
+Desktop if needed. **Stop panel** and **Restart panel** ask for confirmation
+and only target the Outpost panel container. **Exit tray only** leaves the
+panel and game servers running. Open the launcher to bring the icon back.
+
+While running, the tray checks GitHub for the latest public stable release
+shortly after launch and once a day. **Check for updates** checks immediately.
+The request uses no GitHub credentials, so private releases are invisible.
+Notifications never install software. Use **View releases** to get a newer
+installer. Silent upgrades close the tray until the next launch or sign-in.
+
+Standalone PowerShell and manual Compose installs do not include the tray.
+To build Setup from source, run `.\scripts\build-tray.ps1` and
+`.\scripts\test-windows-tray.ps1` in Windows PowerShell before compiling
+`scripts/windows/outpost.nsi` with NSIS. The build uses the 64-bit .NET
+Framework compiler included with Windows.
+
 ## Choosing ports
 
 New installations use TCP 8080 for the panel and 2022 for SFTP on 127.0.0.1.
