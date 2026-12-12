@@ -137,6 +137,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/servers/{id}/update/apply", s.requireAuth(s.handleApplyUpdate))
 	s.mux.HandleFunc("POST /api/servers/{id}/crossplay/check", s.requireAuth(s.handleCheckCrossplayPlugins))
 	s.mux.HandleFunc("POST /api/servers/{id}/crossplay/apply", s.requireAuth(s.handleApplyCrossplayPlugins))
+	s.mux.HandleFunc("POST /api/servers/{id}/crossplay/preview", s.requireAuth(s.handlePreviewCrossplayEnable))
+	s.mux.HandleFunc("POST /api/servers/{id}/crossplay/enable", s.requireAuth(s.handleEnableCrossplay))
 	s.mux.HandleFunc("POST /api/servers/{id}/software", s.requireAuth(s.handleSwitchSoftware))
 	s.mux.HandleFunc("GET /api/servers/{id}/activity", s.requireAuth(s.handleServerActivity))
 	s.mux.HandleFunc("POST /api/servers/{id}/reinstall", s.requireAuth(s.handleReinstallServer))

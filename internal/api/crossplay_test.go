@@ -56,3 +56,36 @@ func TestCrossplayCreationReservesBothPorts(t *testing.T) {
 		t.Fatalf("managed Paper could be switched to Vanilla: %d", resp.StatusCode)
 	}
 }
+
+func TestFabricCrossplayCreation(t *testing.T) {
+	panel, client, base := newTestAPI(t)
+	resp, session := doJSONReq(t, client, "POST", base+"/api/auth/setup", "", map[string]string{
+		"username": "admin", "email": "admin@example.test", "password": "fixture-password",
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("test setup = %d", resp.StatusCode)
+	}
+	token := session["token"].(string)
+	resp, result := doJSONReq(t, client, "POST", base+"/api/servers", token, map[string]any{
+		"name": "Fabric cross-play test", "crossplay": true, "variant": "fabric",
+		"accept_eula": true, "start_now": false,
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("fabric cross-play creation = %d: %v", resp.StatusCode, result)
+	}
+	id := result["id"].(string)
+	srv, err := panel.db.GetServer(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if srv.Game != "minecraft-java" || srv.Variant != "fabric" || srv.Version != "26.3" || srv.GeyserPort == 0 {
+		t.Fatalf("incorrect Fabric cross-play settings: %+v", srv)
+	}
+	resp, _ = doJSONReq(t, client, "POST", base+"/api/servers", token, map[string]any{
+		"name": "Forge cross-play test", "crossplay": true, "variant": "forge",
+		"accept_eula": true, "start_now": false,
+	})
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("forge cross-play should be rejected: %d", resp.StatusCode)
+	}
+}

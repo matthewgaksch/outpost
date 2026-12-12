@@ -31,7 +31,7 @@ func (d *MinecraftJavaDriver) Meta() GameMetadata {
 	return GameMetadata{
 		ID:               "minecraft-java",
 		Name:             "Minecraft: Java Edition",
-		ShortName:        "MC Java",
+		ShortName:        "Minecraft Java",
 		Description:      "Automatic Java runtime selection, direct server JAR management, and visual server.properties.",
 		DefaultPort:      25565,
 		DefaultMemoryMB:  2048,
@@ -403,18 +403,23 @@ func (d *MinecraftJavaDriver) Prepare(ctx context.Context, srv *models.Server, d
 
 	var pluginArgs, pluginEnv []string
 	if srv.GeyserPort != 0 {
-		if srv.Variant != "paper" || srv.Version != CrossplayPaperVersion {
-			return nil, fmt.Errorf("managed cross-play requires Paper %s", CrossplayPaperVersion)
+		platform, ok := CrossplayPlatform(srv.Variant)
+		if !ok {
+			return nil, fmt.Errorf("Bedrock cross-play requires Paper, Purpur, or Fabric (not %s)", srv.Variant)
 		}
 		if err := WriteKeyValueFile(propsPath, map[string]string{
 			"online-mode": "true", "enforce-secure-profile": "false",
 		}, "Minecraft server properties - managed by Gaksch Outpost"); err != nil {
 			return nil, err
 		}
-		if err := ensureCrossplayPlugins(ctx, dataDir, emit); err != nil {
+		if err := ensureCrossplayPlugins(ctx, dataDir, platform, srv.Version, emit); err != nil {
 			return nil, err
 		}
-		pluginArgs, pluginEnv = crossplayRuntime(srv.GeyserPort)
+		if platform == "paper" {
+			pluginArgs, pluginEnv = crossplayRuntime(srv.GeyserPort)
+		} else {
+			_, pluginEnv = crossplayRuntime(srv.GeyserPort)
+		}
 	}
 
 	image := SelectJavaImage(srv.Version, srv.JavaVersion)

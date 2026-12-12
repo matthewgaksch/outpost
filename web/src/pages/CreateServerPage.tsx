@@ -130,6 +130,7 @@ export function CreateServerPage({
   const [step, setStep] = useState<WizardStepID>('software');
   const [selectedGameId, setSelectedGameId] = useState('minecraft-java');
   const [crossplay, setCrossplay] = useState(false);
+  const [crossplaySoftware, setCrossplaySoftware] = useState<'paper' | 'fabric'>('paper');
   const [variant, setVariant] = useState('paper');
   const [versions, setVersions] = useState<VersionInfo[]>([]);
   const [loadingVersions, setLoadingVersions] = useState(false);
@@ -523,6 +524,45 @@ export function CreateServerPage({
   const prevStep = steps[stepIndex - 1]?.id;
   const nextStep = steps[stepIndex + 1]?.id;
 
+  const minecraftGames = ['minecraft-java', 'minecraft-bedrock']
+    .map((id) => games.find((g) => g.id === id))
+    .filter((g): g is GameMetadata => Boolean(g));
+  const otherGames = games.filter((g) => !minecraftGames.includes(g));
+
+  const renderGameCard = (g: GameMetadata) => (
+    <button
+      key={g.id}
+      type="button"
+      onClick={() => {
+        setCrossplay(false);
+        setSelectedGameId(g.id);
+      }}
+      className={`text-left p-3.5 rounded-xl border transition ${
+        !crossplay && selectedGameId === g.id
+          ? 'bg-blue-500/15 border-blue-500 text-white'
+          : 'bg-[#222226] border-white/[0.08] hover:border-white/20 text-neutral-300'
+      }`}
+    >
+      <div className="flex items-start gap-2.5">
+        <GameIcon game={g.id} size="sm" />
+        <div className="flex-1 min-w-0">
+          <div className="flex items-center justify-between gap-2">
+            <div className="font-semibold text-sm text-white truncate">{g.short_name}</div>
+            {g.early_access && (
+              <span className="text-[10px] px-1.5 py-0.5 rounded bg-white/[0.08] text-neutral-300 shrink-0">
+                Early Access
+              </span>
+            )}
+          </div>
+          <div className="text-[11px] text-neutral-400 mt-1 line-clamp-2">{g.description}</div>
+          <div className="text-[10px] text-neutral-500 mt-2 uppercase tracking-wider">
+            {g.default_port}/{g.protocol}
+          </div>
+        </div>
+      </div>
+    </button>
+  );
+
   return (
     <div className="space-y-6">
       {/* Header */}
@@ -599,7 +639,9 @@ export function CreateServerPage({
               <div>
                 <h2 className="text-sm font-semibold text-white mb-1">Choose Game</h2>
                 <p className="text-xs text-neutral-400 mb-3">Select the game server runtime you want to deploy.</p>
+                <h3 className="text-xs font-semibold uppercase tracking-wider text-neutral-400 mb-2">Minecraft</h3>
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                  {minecraftGames.map(renderGameCard)}
                   {crossplayGame && (
                     <button
                       type="button"
@@ -607,7 +649,7 @@ export function CreateServerPage({
                       onClick={() => {
                         setCrossplay(true);
                         setSelectedGameId(crossplayGame.id);
-                        setVariant('paper');
+                        setVariant(crossplaySoftware);
                         setQueuedMods((items) => items.filter((item) => !['geyser', 'floodgate'].includes(item.slug)));
                       }}
                       className={`text-left p-3.5 rounded-xl border transition ${crossplay ? 'bg-blue-500/15 border-blue-500 text-white' : 'bg-[#222226] border-white/[0.08] hover:border-white/20 text-neutral-300'}`}
@@ -616,44 +658,16 @@ export function CreateServerPage({
                         <Network className="w-4 h-4 mt-0.5 text-blue-300 shrink-0" />
                         <div>
                           <div className="font-semibold text-sm text-white">Java + Bedrock</div>
-                          <div className="text-[11px] text-neutral-400 mt-1">One Minecraft world powered by Paper, Geyser, and Floodgate.</div>
+                          <div className="text-[11px] text-neutral-400 mt-1">One Minecraft world for Java and Bedrock players, powered by Geyser and Floodgate on Paper or Fabric.</div>
+                          <div className="text-[10px] text-neutral-500 mt-2 uppercase tracking-wider">25565/TCP</div>
                         </div>
                       </div>
                     </button>
                   )}
-                  {games.map((g) => (
-                    <button
-                      key={g.id}
-                      type="button"
-                      onClick={() => {
-                        setCrossplay(false);
-                        setSelectedGameId(g.id);
-                      }}
-                      className={`text-left p-3.5 rounded-xl border transition ${
-                        !crossplay && selectedGameId === g.id
-                          ? 'bg-blue-500/15 border-blue-500 text-white'
-                          : 'bg-[#222226] border-white/[0.08] hover:border-white/20 text-neutral-300'
-                      }`}
-                    >
-                      <div className="flex items-start gap-2.5">
-                        <GameIcon game={g.id} size="sm" />
-                        <div className="flex-1 min-w-0">
-                          <div className="flex items-center justify-between gap-2">
-                            <div className="font-semibold text-sm text-white truncate">{g.short_name}</div>
-                            {g.early_access && (
-                              <span className="text-[10px] px-1.5 py-0.5 rounded bg-white/[0.08] text-neutral-300 shrink-0">
-                                Early Access
-                              </span>
-                            )}
-                          </div>
-                          <div className="text-[11px] text-neutral-400 mt-1 line-clamp-2">{g.description}</div>
-                          <div className="text-[10px] text-neutral-500 mt-2 uppercase tracking-wider">
-                            {g.default_port}/{g.protocol}
-                          </div>
-                        </div>
-                      </div>
-                    </button>
-                  ))}
+                </div>
+                <h3 className="text-xs font-semibold uppercase tracking-wider text-neutral-400 mt-5 mb-2">More games</h3>
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                  {otherGames.map(renderGameCard)}
                 </div>
                 {gameMeta.early_access && (
                   <div className="mt-3 px-3.5 py-2.5 rounded-xl bg-[#222226] border border-white/[0.08] text-xs text-neutral-300">
@@ -663,9 +677,49 @@ export function CreateServerPage({
               </div>
 
               {crossplayVersion ? (
-                <div className="rounded-xl border border-white/[0.08] bg-[#222226] p-3.5 text-xs text-neutral-300">
-                  <p className="font-medium text-white">Paper {crossplayVersion} · Java 25</p>
-                  <p className="mt-1">Outpost installs Geyser and Floodgate on first start and assigns a Bedrock TCP and UDP port automatically.</p>
+                <div className="space-y-3">
+                  <div>
+                    <h2 className="text-sm font-semibold text-white mb-1">Server Software</h2>
+                    <p className="text-xs text-neutral-400 mb-3">Choose what runs the Java side of this cross-play server.</p>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                      {(
+                        [
+                          { id: 'paper', name: 'Paper', description: 'High-performance plugin server. Geyser and Floodgate run as plugins.' },
+                          { id: 'fabric', name: 'Fabric', description: 'Modded server with Fabric Loader. Geyser, Floodgate, and Fabric API run as mods.' },
+                        ] as const
+                      ).map((option) => (
+                        <button
+                          key={option.id}
+                          type="button"
+                          aria-pressed={crossplaySoftware === option.id}
+                          onClick={() => {
+                            setCrossplaySoftware(option.id);
+                            setVariant(option.id);
+                          }}
+                          className={`text-left p-3 rounded-xl border transition ${
+                            crossplaySoftware === option.id
+                              ? 'bg-blue-500/15 border-blue-500 text-white'
+                              : 'bg-[#222226] border-white/[0.08] hover:border-white/20 text-neutral-300'
+                          }`}
+                        >
+                          <div className="flex items-start gap-2.5">
+                            <SoftwareIcon variant={option.id} size="sm" />
+                            <div>
+                              <div className="text-sm font-medium text-white">{option.name}</div>
+                              <div className="text-xs text-neutral-400 mt-0.5">{option.description}</div>
+                            </div>
+                          </div>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <div className="rounded-xl border border-white/[0.08] bg-[#222226] p-3.5 text-xs text-neutral-300">
+                    <p className="font-medium text-white">{crossplaySoftware === 'fabric' ? 'Fabric' : 'Paper'} {crossplayVersion} · Java 25</p>
+                    <p className="mt-1">Outpost installs Geyser and Floodgate{crossplaySoftware === 'fabric' ? ' and Fabric API' : ''} on first start and assigns a Bedrock TCP and UDP port automatically.</p>
+                    {queuedMods.length > 0 && (
+                      <p className="mt-2 text-amber-300">Heads up: Bedrock players connect through Geyser, which translates the vanilla game. Content from your {queuedMods.length} queued {crossplaySoftware === 'fabric' ? 'mod' : 'plugin'}(s) — custom blocks, items, or mobs — may not work properly for Bedrock players.</p>
+                    )}
+                  </div>
                 </div>
               ) : <>
               <div>
@@ -1369,7 +1423,7 @@ export function CreateServerPage({
                         onChange={(e) => setMrAllVersions(e.target.checked)}
                         className="accent-blue-500"
                       />
-                      All MC versions
+                      All Minecraft versions
                     </label>
                     <button
                       type="submit"

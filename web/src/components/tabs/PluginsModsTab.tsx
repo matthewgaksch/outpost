@@ -331,7 +331,7 @@ export function PluginsModsTab({
                 onChange={(e) => setAllVersions(e.target.checked)}
                 className="accent-blue-500"
               />
-              All MC versions
+              All Minecraft versions
             </label>
 
             <button

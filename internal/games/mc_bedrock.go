@@ -27,7 +27,7 @@ func (d *MinecraftBedrockDriver) Meta() GameMetadata {
 	return GameMetadata{
 		ID:              "minecraft-bedrock",
 		Name:            "Minecraft: Bedrock Edition",
-		ShortName:       "MC Bedrock",
+		ShortName:       "Minecraft Bedrock",
 		Description:     "Official Mojang Bedrock Dedicated Server for mobile, console, and Windows cross-play.",
 		DefaultPort:     19132,
 		DefaultMemoryMB: 2048,

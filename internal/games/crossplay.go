@@ -27,9 +27,29 @@ const (
 	crossplayManifest  = "versions.json"
 	geyserJar          = "Geyser-Spigot.jar"
 	floodgateJar       = "floodgate-spigot.jar"
+	geyserFabricJar    = "Geyser-Fabric.jar"
+	floodgateFabricJar = "Floodgate-Fabric.jar"
+	fabricAPIJar       = "fabric-api.jar"
 	geyserVersionsURL  = "https://api.modrinth.com/v2/project/geyser/version"
 	floodgateBuildsURL = "https://download.geysermc.org/v2/projects/floodgate/versions/"
 )
+
+// CrossplayVersion is the Minecraft version Outpost pins for managed
+// cross-play installs created through the wizard.
+const CrossplayVersion = CrossplayPaperVersion
+
+// CrossplayPlatform maps a server variant to the Geyser/Floodgate build
+// flavour it can run: Bukkit-family servers use plugins, Fabric uses mods.
+func CrossplayPlatform(variant string) (string, bool) {
+	switch variant {
+	case "paper", "purpur":
+		return "paper", true
+	case "fabric":
+		return "fabric", true
+	default:
+		return "", false
+	}
+}
 
 type crossplayRelease struct {
 	project  string
@@ -43,6 +63,15 @@ type crossplayRelease struct {
 type CrossplayReleases struct {
 	geyser    crossplayRelease
 	floodgate crossplayRelease
+	fabricAPI *crossplayRelease
+}
+
+func (releases CrossplayReleases) all() []crossplayRelease {
+	out := []crossplayRelease{releases.geyser, releases.floodgate}
+	if releases.fabricAPI != nil {
+		out = append(out, *releases.fabricAPI)
+	}
+	return out
 }
 
 type CrossplayPluginStatus struct {
@@ -53,18 +82,27 @@ type CrossplayPluginStatus struct {
 
 func ResolveServerBuild(ctx context.Context, driver Driver, srv *models.Server) (*ResolvedBuild, error) {
 	if srv.GeyserPort != 0 {
-		if srv.Game != "minecraft-java" || srv.Variant != "paper" || srv.Version != CrossplayPaperVersion {
-			return nil, fmt.Errorf("managed cross-play requires Paper %s", CrossplayPaperVersion)
+		if srv.Game != "minecraft-java" {
+			return nil, fmt.Errorf("managed cross-play is only available for Minecraft Java")
 		}
-		return resolvePaperBuild(ctx, srv.Version, true)
+		switch srv.Variant {
+		case "paper":
+			return resolvePaperBuild(ctx, srv.Version, true)
+		case "purpur", "fabric":
+			return driver.ResolveLatest(ctx, srv.Variant, srv.Version)
+		default:
+			return nil, fmt.Errorf("Bedrock cross-play requires Paper, Purpur, or Fabric (not %s)", srv.Variant)
+		}
 	}
 	return driver.ResolveLatest(ctx, srv.Variant, srv.Version)
 }
 
-func ResolveCrossplayPlugins(ctx context.Context) (CrossplayReleases, error) {
+// resolveModrinthRelease finds the newest Modrinth build of a project for a
+// loader and Minecraft version, normalized to a stable target filename.
+func resolveModrinthRelease(ctx context.Context, project, slug, loader, mcVersion, targetFilename string) (crossplayRelease, error) {
 	query := url.Values{
-		"loaders":       {`["paper"]`},
-		"game_versions": {fmt.Sprintf(`[%q]`, CrossplayPaperVersion)},
+		"loaders":       {fmt.Sprintf(`[%q]`, loader)},
+		"game_versions": {fmt.Sprintf(`[%q]`, mcVersion)},
 	}
 	var builds []struct {
 		Version string `json:"version_number"`
@@ -74,30 +112,53 @@ func ResolveCrossplayPlugins(ctx context.Context) (CrossplayReleases, error) {
 			Hashes   map[string]string `json:"hashes"`
 		} `json:"files"`
 	}
-	if err := fetchJSON(ctx, geyserVersionsURL+"?"+query.Encode(), &builds); err != nil {
-		return CrossplayReleases{}, fmt.Errorf("check compatible Geyser builds: %w", err)
+	u := fmt.Sprintf("https://api.modrinth.com/v2/project/%s/version?%s", url.PathEscape(slug), query.Encode())
+	if err := fetchJSON(ctx, u, &builds); err != nil {
+		return crossplayRelease{}, fmt.Errorf("check compatible %s builds: %w", project, err)
 	}
-	var releases CrossplayReleases
 	// Modrinth lists the latest compatible builds first. Geyser publishes its
-	// Paper builds as betas, including Bedrock protocol compatibility updates.
+	// builds as betas, including Bedrock protocol compatibility updates.
 	for _, build := range builds {
 		for _, asset := range build.Files {
-			u, err := url.Parse(asset.URL)
-			if asset.Filename == geyserJar && build.Version != "" && validDigest(asset.Hashes["sha512"], 64) &&
-				err == nil && u.Scheme == "https" && u.Host == "cdn.modrinth.com" {
-				releases.geyser = crossplayRelease{
-					project: "Geyser", version: build.Version, filename: geyserJar,
+			parsed, err := url.Parse(asset.URL)
+			if strings.HasSuffix(asset.Filename, ".jar") && build.Version != "" && validDigest(asset.Hashes["sha512"], 64) &&
+				err == nil && parsed.Scheme == "https" && parsed.Host == "cdn.modrinth.com" {
+				return crossplayRelease{
+					project: project, version: build.Version, filename: targetFilename,
 					url: asset.URL, sha512: asset.Hashes["sha512"],
-				}
-				break
+				}, nil
 			}
 		}
-		if releases.geyser.version != "" {
-			break
-		}
 	}
-	if releases.geyser.version == "" {
-		return CrossplayReleases{}, fmt.Errorf("no verified Geyser build for Paper %s", CrossplayPaperVersion)
+	return crossplayRelease{}, fmt.Errorf("no verified %s build for %s %s", project, loader, mcVersion)
+}
+
+func ResolveCrossplayPlugins(ctx context.Context, platform, mcVersion string) (CrossplayReleases, error) {
+	if platform != "paper" && platform != "fabric" {
+		return CrossplayReleases{}, fmt.Errorf("unknown cross-play platform %q", platform)
+	}
+	var releases CrossplayReleases
+	var err error
+	geyserTarget := geyserJar
+	if platform == "fabric" {
+		geyserTarget = geyserFabricJar
+	}
+	releases.geyser, err = resolveModrinthRelease(ctx, "Geyser", "geyser", platform, mcVersion, geyserTarget)
+	if err != nil {
+		return CrossplayReleases{}, err
+	}
+
+	if platform == "fabric" {
+		releases.floodgate, err = resolveModrinthRelease(ctx, "Floodgate", "floodgate", platform, mcVersion, floodgateFabricJar)
+		if err != nil {
+			return CrossplayReleases{}, err
+		}
+		api, err := resolveModrinthRelease(ctx, "Fabric API", "fabric-api", platform, mcVersion, fabricAPIJar)
+		if err != nil {
+			return CrossplayReleases{}, err
+		}
+		releases.fabricAPI = &api
+		return releases, nil
 	}
 
 	var floodgate struct {
@@ -143,8 +204,18 @@ func installedCrossplayPlugins(dataDir string) map[string]string {
 			return nil
 		}
 	}
-	for project, filename := range map[string]string{"Geyser": geyserJar, "Floodgate": floodgateJar} {
-		if entry, err := root.Lstat(filepath.Join(crossplayDir, filename)); err != nil || !entry.Mode().IsRegular() {
+	for project, filenames := range map[string][]string{
+		"Geyser":     {geyserJar, geyserFabricJar},
+		"Floodgate":  {floodgateJar, floodgateFabricJar},
+		"Fabric API": {fabricAPIJar},
+	} {
+		found := false
+		for _, filename := range filenames {
+			if entry, err := root.Lstat(filepath.Join(crossplayDir, filename)); err == nil && entry.Mode().IsRegular() {
+				found = true
+			}
+		}
+		if !found {
 			delete(installed, project)
 		}
 	}
@@ -153,9 +224,9 @@ func installedCrossplayPlugins(dataDir string) map[string]string {
 
 func (releases CrossplayReleases) Status(dataDir string) ([]CrossplayPluginStatus, bool) {
 	installed := installedCrossplayPlugins(dataDir)
-	items := make([]CrossplayPluginStatus, 0, 2)
+	items := make([]CrossplayPluginStatus, 0, 3)
 	available := false
-	for _, release := range []crossplayRelease{releases.geyser, releases.floodgate} {
+	for _, release := range releases.all() {
 		current := installed[release.project]
 		items = append(items, CrossplayPluginStatus{Project: release.project, Installed: current, Latest: release.version})
 		available = available || current != release.version
@@ -176,8 +247,8 @@ func (releases CrossplayReleases) Stage(ctx context.Context, dataDir string) (st
 			_ = os.RemoveAll(staging)
 		}
 	}()
-	manifest := make(map[string]string, 2)
-	for _, release := range []crossplayRelease{releases.geyser, releases.floodgate} {
+	manifest := make(map[string]string, 3)
+	for _, release := range releases.all() {
 		err := downloadFile(ctx, release.url, filepath.Join(staging, release.filename), downloadOpts{
 			Game: "crossplay", SHA256: release.sha256, SHA512: release.sha512, MaxSize: 128 << 20,
 		})
@@ -205,22 +276,83 @@ func ActivateCrossplayPlugins(dataDir, staging string, start func() error) error
 	return files.ReplaceServerDataDir(staging, filepath.Join(dataDir, crossplayDir), start)
 }
 
-func ensureCrossplayPlugins(ctx context.Context, dataDir string, emit func(string)) error {
+func ensureCrossplayPlugins(ctx context.Context, dataDir, platform, mcVersion string, emit func(string)) error {
 	installed := installedCrossplayPlugins(dataDir)
-	if installed["Geyser"] != "" && installed["Floodgate"] != "" {
-		return nil
+	ready := installed["Geyser"] != "" && installed["Floodgate"] != ""
+	if platform == "fabric" && installed["Fabric API"] == "" {
+		ready = false
 	}
-	emit("[Outpost] Installing Geyser and Floodgate for Java + Bedrock cross-play...")
-	releases, err := ResolveCrossplayPlugins(ctx)
-	if err != nil {
+	if !ready {
+		emit("[Outpost] Installing Geyser and Floodgate for Java + Bedrock cross-play...")
+		releases, err := ResolveCrossplayPlugins(ctx, platform, mcVersion)
+		if err != nil {
+			return err
+		}
+		staging, err := releases.Stage(ctx, dataDir)
+		if err != nil {
+			return err
+		}
+		defer os.RemoveAll(staging)
+		if err := ActivateCrossplayPlugins(dataDir, staging, nil); err != nil {
+			return err
+		}
+	}
+	if platform == "fabric" {
+		return syncFabricCrossplayMods(dataDir)
+	}
+	return nil
+}
+
+// syncFabricCrossplayMods copies the managed Fabric builds into mods/, where
+// the Fabric loader picks them up. Managed filenames are stable, so updated
+// builds simply replace the previous copy.
+func syncFabricCrossplayMods(dataDir string) error {
+	modsDir := filepath.Join(dataDir, "mods")
+	if err := os.MkdirAll(modsDir, 0o755); err != nil {
 		return err
 	}
-	staging, err := releases.Stage(ctx, dataDir)
-	if err != nil {
-		return err
+	for _, filename := range []string{geyserFabricJar, floodgateFabricJar, fabricAPIJar} {
+		source, err := os.ReadFile(filepath.Join(dataDir, crossplayDir, filename))
+		if err != nil {
+			return fmt.Errorf("managed cross-play mod %s is missing: %w", filename, err)
+		}
+		if err := atomicWriteFile(filepath.Join(modsDir, filename), source, 0o644); err != nil {
+			return err
+		}
 	}
-	defer os.RemoveAll(staging)
-	return ActivateCrossplayPlugins(dataDir, staging, nil)
+	return nil
+}
+
+// ServerContent is one user-installed mod or plugin jar found in a server
+// directory. Managed cross-play jars are not reported.
+type ServerContent struct {
+	Name string `json:"name"`
+	Kind string `json:"kind"` // mods | plugins
+}
+
+// DetectServerContent lists user-installed mod and plugin jars. Content mods
+// add blocks, items, or entities Bedrock clients cannot see, so callers warn
+// before enabling Geyser on a server that has any.
+func DetectServerContent(dataDir string) []ServerContent {
+	var out []ServerContent
+	for _, kind := range []string{"mods", "plugins"} {
+		entries, err := os.ReadDir(filepath.Join(dataDir, kind))
+		if err != nil {
+			continue
+		}
+		for _, entry := range entries {
+			name := entry.Name()
+			lower := strings.ToLower(name)
+			if entry.IsDir() || !strings.HasSuffix(lower, ".jar") {
+				continue
+			}
+			if strings.HasPrefix(lower, "geyser") || strings.HasPrefix(lower, "floodgate") || strings.HasPrefix(lower, "fabric-api") {
+				continue
+			}
+			out = append(out, ServerContent{Name: name, Kind: kind})
+		}
+	}
+	return out
 }
 
 func crossplayRuntime(port int) (args, env []string) {

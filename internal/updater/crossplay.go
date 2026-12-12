@@ -15,11 +15,15 @@ func (s *Service) UpdateCrossplayPlugins(srv *models.Server) (games.CrossplayRel
 	if s.runtime == nil {
 		return games.CrossplayReleases{}, errors.New("game runtime is unavailable")
 	}
+	platform, ok := games.CrossplayPlatform(srv.Variant)
+	if !ok {
+		return games.CrossplayReleases{}, fmt.Errorf("Bedrock cross-play requires Paper, Purpur, or Fabric (not %s)", srv.Variant)
+	}
 	var releases games.CrossplayReleases
 	err := s.runtime.WithServerLock(srv.ID, func() error {
 		ctx := s.runtime.DetachedContext()
 		var err error
-		releases, err = games.ResolveCrossplayPlugins(ctx)
+		releases, err = games.ResolveCrossplayPlugins(ctx, platform, srv.Version)
 		if err != nil {
 			return err
 		}

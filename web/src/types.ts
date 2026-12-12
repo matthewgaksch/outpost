@@ -222,6 +222,13 @@ export interface CrossplayPluginStatus {
   update_available: boolean;
 }
 
+export interface CrossplayPreview {
+  eligible: boolean;
+  reason?: string;
+  platform?: string;
+  content: { name: string; kind: string }[];
+}
+
 export interface FileEntry {
   name: string;
   path: string;

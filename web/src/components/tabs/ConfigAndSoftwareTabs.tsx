@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { api } from '../../api';
-import type { ConfigField, CrossplayPluginStatus, GameMetadata, Server, VersionInfo } from '../../types';
+import type { ConfigField, CrossplayPluginStatus, CrossplayPreview, GameMetadata, Server, VersionInfo } from '../../types';
 import { isAllowlistedSoftwareVersion } from '../../utils/versions';
 import { SoftwareIcon, softwareRecommendation } from '../GameIcons';
 import { ArrowUpCircle, CheckCircle2, FileCode2, Loader2, RefreshCw, Save } from 'lucide-react';
@@ -252,10 +252,11 @@ export function SoftwareTab({
   };
 
   return (
+    <div className="space-y-5">
     <div className="grid grid-cols-1 xl:grid-cols-2 gap-5">
       <div className="bg-[#18181b] border border-white/[0.08] rounded-2xl p-4 sm:p-6 space-y-5">
         <div className="flex items-center justify-between">
-          <h3 className="text-sm font-semibold text-white">{server.geyser_port ? 'Paper updates' : 'Updates'}</h3>
+          <h3 className="text-sm font-semibold text-white">{server.geyser_port ? 'Cross-play updates' : 'Updates'}</h3>
           {canManage && (
             <button
               type="button"
@@ -298,14 +299,14 @@ export function SoftwareTab({
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white hover:bg-neutral-200 text-neutral-950 font-semibold"
               >
                 {applying ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <ArrowUpCircle className="w-3.5 h-3.5" />}
-              {updateInfo.installed ? 'Update' : 'Install Paper'}
+              {updateInfo.installed ? 'Update' : 'Install build'}
               </button>
             )}
           </div>
         )}
 
         <label className="flex items-center justify-between p-3.5 rounded-xl bg-[#222226] border border-white/[0.06] cursor-pointer">
-          <span className="text-xs font-medium text-neutral-200">{server.geyser_port ? 'Automatic Paper updates' : 'Automatic updates'}</span>
+          <span className="text-xs font-medium text-neutral-200">Automatic updates</span>
           <input
             type="checkbox"
             disabled={!canManage}
@@ -403,6 +404,110 @@ export function SoftwareTab({
       </form>
       )}
     </div>
+    {server.game === 'minecraft-java' && !server.geyser_port && (
+      <CrossplayEnablePanel key={`enable-${server.id}`} server={server} canManage={canManage} onUpdated={onUpdated} />
+    )}
+    </div>
+  );
+}
+
+function CrossplayEnablePanel({
+  server,
+  canManage,
+  onUpdated,
+}: {
+  server: Server;
+  canManage: boolean;
+  onUpdated: (s: Server) => void;
+}) {
+  const [preview, setPreview] = useState<CrossplayPreview>();
+  const [busy, setBusy] = useState<'preview' | 'enable'>();
+  const [acknowledged, setAcknowledged] = useState(false);
+  const [error, setError] = useState('');
+  const [enabledPort, setEnabledPort] = useState(0);
+
+  async function runPreview() {
+    setBusy('preview');
+    setError('');
+    try {
+      setPreview(await api.previewCrossplayEnable(server.id));
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : 'Could not check cross-play compatibility');
+    } finally {
+      setBusy(undefined);
+    }
+  }
+
+  async function runEnable() {
+    setBusy('enable');
+    setError('');
+    try {
+      const updated = await api.enableCrossplay(server.id, acknowledged);
+      setEnabledPort(updated.geyser_port || 0);
+      onUpdated(updated);
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : 'Could not enable Bedrock cross-play');
+    } finally {
+      setBusy(undefined);
+    }
+  }
+
+  const hasContent = (preview?.content.length || 0) > 0;
+
+  return (
+    <section className="bg-[#18181b] border border-white/[0.08] rounded-2xl p-4 sm:p-6 space-y-4">
+      <h3 className="text-sm font-semibold text-white">Bedrock cross-play (Geyser)</h3>
+      <p className="text-xs text-neutral-400">
+        Let Minecraft Bedrock players on mobile, console, and Windows join this Java server. Outpost installs Geyser
+        and Floodgate{server.variant === 'fabric' ? ' and Fabric API as mods' : ' as plugins'}, reserves a Bedrock
+        port, and keeps them updated. It takes effect the next time the server restarts.
+      </p>
+      {enabledPort > 0 ? (
+        <p role="status" className="p-3 rounded-xl bg-[#222226] border border-white/[0.12] text-white text-xs">
+          Bedrock cross-play is enabled on port {enabledPort} (TCP + UDP). Restart the server to start Geyser.
+        </p>
+      ) : (
+        <>
+          {!preview && canManage && (
+            <button type="button" onClick={() => void runPreview()} disabled={!!busy}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#222226] hover:bg-[#2c2c31] disabled:opacity-50 border border-white/[0.08] text-xs text-neutral-200">
+              {busy === 'preview' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
+              Check compatibility
+            </button>
+          )}
+          {preview && !preview.eligible && (
+            <p role="status" className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/25 text-amber-200 text-xs">{preview.reason}</p>
+          )}
+          {preview?.eligible && (
+            <div className="space-y-3">
+              {hasContent && (
+                <div className="p-3.5 rounded-xl bg-amber-500/10 border border-amber-500/25 text-xs space-y-2">
+                  <p className="text-amber-200 font-medium">This server has mods or plugins installed — modded servers may not work properly with Geyser.</p>
+                  <p className="text-amber-200/80">Geyser translates the vanilla game for Bedrock players. Custom blocks, items, and mobs from this content will be missing or broken for them, even though Java players are unaffected:</p>
+                  <ul className="list-disc pl-5 text-amber-200/90 space-y-0.5">
+                    {preview.content.map((item) => (
+                      <li key={`${item.kind}-${item.name}`}><span className="font-mono">{item.name}</span> <span className="text-amber-200/60">({item.kind})</span></li>
+                    ))}
+                  </ul>
+                  <label className="flex items-start gap-2 text-amber-100 cursor-pointer pt-1">
+                    <input type="checkbox" checked={acknowledged} onChange={(e) => setAcknowledged(e.target.checked)} className="w-4 h-4 mt-0.5 accent-amber-500" />
+                    <span>I understand Bedrock players may not be able to use this modded content properly.</span>
+                  </label>
+                </div>
+              )}
+              {canManage && (
+                <button type="button" onClick={() => void runEnable()} disabled={!!busy || (hasContent && !acknowledged)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white hover:bg-neutral-200 disabled:opacity-50 text-neutral-950 text-xs font-semibold">
+                  {busy === 'enable' && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  {busy === 'enable' ? 'Enabling…' : 'Add Bedrock cross-play'}
+                </button>
+              )}
+            </div>
+          )}
+        </>
+      )}
+      {error && <p role="alert" className="p-3 rounded-xl bg-red-500/10 text-red-300 text-xs">{error}</p>}
+    </section>
   );
 }
 

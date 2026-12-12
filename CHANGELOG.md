@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Minecraft is now its own category at the top of the game picker, games are
+  named Minecraft Java and Minecraft Bedrock, and Java + Bedrock cross-play
+  (third in the category) can run on Paper or Fabric instead of Paper only.
+  Existing Paper, Purpur, and Fabric servers can also add Bedrock cross-play
+  later from the Software tab; Outpost warns first when it detects installed
+  mods or plugins, because modded content may not work properly for Bedrock
+  players through Geyser.
+
 - The panel tab now shows the Gaksch Outpost icon as its browser favicon.
 
 - Windows Setup warns when the installed Gaksch Outpost version is newer than

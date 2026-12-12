@@ -8,6 +8,7 @@ import type {
   GameMetadata,
   InstalledModrinthItem,
   CrossplayPluginStatus,
+  CrossplayPreview,
   InstalledModrinthResponse,
   MinecraftPlayersData,
   ModrinthSearchResponse,
@@ -232,6 +233,13 @@ export const api = {
     request<CrossplayPluginStatus>(`/api/servers/${id}/crossplay/check`, { method: 'POST' }),
   applyCrossplayPlugins: (id: string) =>
     request<CrossplayPluginStatus>(`/api/servers/${id}/crossplay/apply`, { method: 'POST' }),
+  previewCrossplayEnable: (id: string) =>
+    request<CrossplayPreview>(`/api/servers/${id}/crossplay/preview`, { method: 'POST' }),
+  enableCrossplay: (id: string, acknowledgeContentWarning: boolean) =>
+    request<Server>(`/api/servers/${id}/crossplay/enable`, {
+      method: 'POST',
+      body: JSON.stringify({ acknowledge_content_warning: acknowledgeContentWarning }),
+    }),
   switchSoftware: (id: string, variant: string, version: string) =>
     request<Server>(`/api/servers/${id}/software`, {
       method: 'POST',

@@ -125,14 +125,17 @@ func (s *Server) handleCreateServer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if req.Crossplay {
+		if req.Variant == "" {
+			req.Variant = "paper"
+		}
 		if (req.Game != "" && req.Game != "minecraft-java") ||
-			(req.Variant != "" && req.Variant != "paper") ||
-			(req.Version != "" && req.Version != games.CrossplayPaperVersion) ||
+			(req.Variant != "paper" && req.Variant != "fabric") ||
+			(req.Version != "" && req.Version != games.CrossplayVersion) ||
 			(req.JavaVersion != "" && req.JavaVersion != "25") {
-			writeError(w, http.StatusBadRequest, "managed cross-play requires Paper "+games.CrossplayPaperVersion+" with Java 25")
+			writeError(w, http.StatusBadRequest, "managed cross-play requires Paper or Fabric "+games.CrossplayVersion+" with Java 25")
 			return
 		}
-		req.Game, req.Variant, req.Version = "minecraft-java", "paper", games.CrossplayPaperVersion
+		req.Game, req.Version = "minecraft-java", games.CrossplayVersion
 		if req.Config == nil {
 			req.Config = make(map[string]string)
 		}
@@ -629,7 +632,7 @@ func (s *Server) handleSwitchSoftware(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if srv.GeyserPort != 0 {
-		writeError(w, http.StatusBadRequest, "managed cross-play uses Paper "+games.CrossplayPaperVersion+"; use Updates to install newer builds")
+		writeError(w, http.StatusBadRequest, "managed cross-play keeps its "+srv.Variant+" "+games.CrossplayVersion+" setup; use Updates to install newer builds")
 		return
 	}
 	work := context.Background()
