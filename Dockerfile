@@ -1,4 +1,4 @@
-FROM node:22-alpine AS ui-builder
+FROM node:25-alpine AS ui-builder
 WORKDIR /src/web
 RUN npm install -g pnpm@12
 COPY web/package.json web/pnpm-lock.yaml* web/pnpm-workspace.yaml ./
