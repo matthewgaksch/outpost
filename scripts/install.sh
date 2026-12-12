@@ -7,9 +7,15 @@ set -eu
 #   curl -fsSL https://outpost.gaksch.net/install.sh | sh -s -- --port 8080 --sftp-port 2022
 
 INSTALL_DIR="${OUTPOST_INSTALL_DIR:-/opt/outpost}"
+# The standalone website substitutes its verified download helper here.
+DISTRIBUTION=registry
+# OUTPOST_DISTRIBUTION_HELPER
+PORT_SET="${OUTPOST_PORT:+1}"
+SFTP_SET="${OUTPOST_SFTP_PORT:+1}"
 PORT="${OUTPOST_PORT:-8080}"
 SFTP_PORT="${OUTPOST_SFTP_PORT:-2022}"
 PUBLIC_HOST="${OUTPOST_PUBLIC_HOST:-}"
+IMAGE_SET="${OUTPOST_IMAGE:+1}"
 IMAGE="${OUTPOST_IMAGE:-ghcr.io/matthewgaksch/outpost:latest}"
 TRUSTED_PROXIES="${OUTPOST_TRUSTED_PROXIES:-}"
 MODE="docker"
@@ -25,7 +31,7 @@ Options:
   --port <port>             Web UI / API port (default: 8080)
   --sftp-port <port>        SFTP port (default: 2022)
   --host <host>             Public IP or domain shown in connection addresses
-  --image <image>           Container image (default: ghcr.io/matthewgaksch/outpost:latest)
+  --image <image>           Override the default Docker image
   --trusted-proxies <cidrs> Comma-separated reverse proxy IPs or CIDRs
   --binary                  Install native static binary + systemd service (Linux)
   --non-interactive         Skip prompts
@@ -36,10 +42,10 @@ EOF
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --dir) INSTALL_DIR="$2"; shift 2 ;;
-    --port) PORT="$2"; shift 2 ;;
-    --sftp-port) SFTP_PORT="$2"; shift 2 ;;
+    --port) PORT="$2"; PORT_SET=1; shift 2 ;;
+    --sftp-port) SFTP_PORT="$2"; SFTP_SET=1; shift 2 ;;
     --host) PUBLIC_HOST="$2"; shift 2 ;;
-    --image) IMAGE="$2"; shift 2 ;;
+    --image) IMAGE="$2"; IMAGE_SET=1; shift 2 ;;
     --trusted-proxies) TRUSTED_PROXIES="$2"; shift 2 ;;
     --binary) MODE="binary"; shift 1 ;;
     --non-interactive) NON_INTERACTIVE=1; shift 1 ;;
@@ -73,7 +79,8 @@ install_root() {
   base="$(basename "$dest")"
   tmp="$(run_root mktemp "$dest_dir/.$base.XXXXXX")"
   run_root cp "$src" "$tmp"
-  run_root chown root:root "$tmp"
+  # UID and GID 0 are portable across Linux (root) and macOS (wheel).
+  run_root chown 0:0 "$tmp"
   run_root chmod "$mode" "$tmp"
   run_root mv -f "$tmp" "$dest"
 }
@@ -121,6 +128,11 @@ esac
 log "Gaksch Outpost Installer (${OS}/${ARCH}, mode=${MODE})"
 
 # Ensure Docker exists (needed for both modes because game servers run in containers)
+if [ "$DISTRIBUTION" = cloudflare ]; then
+  need_cmd curl || err "Install curl first."
+  [ "$MODE" = docker ] || err "This preview supports Docker installation only."
+  need_cmd docker || err "Install Docker with Compose v2 and start the engine first."
+fi
 if ! need_cmd docker; then
   if [ "$OS" = "linux" ]; then
     log "Docker not found. Installing Docker..."
@@ -161,17 +173,62 @@ if [ -f "$INSTALL_DIR/docker-compose.yml" ] || [ -f "/etc/systemd/system/outpost
   FRESH=0
 fi
 
+# A repeat installation must not move an existing dashboard or SFTP endpoint.
+# Read only the expected numeric values, never execute the saved environment.
+if [ "$FRESH" -eq 0 ] && [ "$MODE" = docker ] && [ -f "$INSTALL_DIR/.env" ]; then
+  if [ -z "$PORT_SET" ]; then
+    saved="$(sed -n 's/^OUTPOST_PORT=//p' "$INSTALL_DIR/.env")"
+    PORT="${saved:-$PORT}"
+  fi
+  if [ -z "$SFTP_SET" ]; then
+    saved="$(sed -n 's/^OUTPOST_SFTP_PORT=//p' "$INSTALL_DIR/.env")"
+    SFTP_PORT="${saved:-$SFTP_PORT}"
+  fi
+fi
+for number in "$PORT" "$SFTP_PORT"; do
+  case "$number" in ''|*[!0-9]*) err "Invalid TCP port" ;; esac
+  [ "$number" -ge 1 ] && [ "$number" -le 65535 ] || err "Invalid TCP port"
+done
+[ "$PORT" -ne "$SFTP_PORT" ] || err "Choose different web and SFTP ports"
+
 if [ "$FRESH" -eq 1 ]; then
   check_port_free "$PORT" || err "Port $PORT is already in use. Choose another with --port."
   check_port_free "$SFTP_PORT" || err "Port $SFTP_PORT is already in use. Choose another with --sftp-port."
 fi
 
+case "$INSTALL_DIR" in
+  /*) ;;
+  *) err "Use an absolute installation directory" ;;
+esac
+case "$INSTALL_DIR" in
+  /|*[!a-zA-Z0-9_./-]*|*/../*|*/..) err "Choose a dedicated installation path without spaces or special characters" ;;
+esac
+if [ -L "$INSTALL_DIR" ] || [ -L "$INSTALL_DIR/data" ]; then err "Choose a regular directory"; fi
+if [ "$MODE" = docker ] && [ -f "$INSTALL_DIR/docker-compose.yml" ] &&
+    ! grep -Fqx '    container_name: gaksch-outpost' "$INSTALL_DIR/docker-compose.yml"; then
+  err "The destination contains a different Compose project."
+fi
+LOCAL_IMAGE=0
+if [ "$DISTRIBUTION" = cloudflare ] && [ -z "$IMAGE_SET" ]; then
+  IMAGE="$(download_outpost_image "$DOCKER")" || err "Could not verify or load the Docker image."
+  LOCAL_IMAGE=1
+fi
 run_root mkdir -p "$INSTALL_DIR/data"
-HOST_DATA_DIR="$(cd "$INSTALL_DIR/data" && pwd)"
+INSTALL_DIR="$(cd "$INSTALL_DIR" && pwd -P)"
+[ "$INSTALL_DIR" != / ] || err "The root directory is not an installation location"
+HOST_DATA_DIR="$(cd "$INSTALL_DIR/data" && pwd -P)"
 
 if [ "$MODE" = "docker" ]; then
+  BIND_PREFIX=""
+  if [ "$DISTRIBUTION" = cloudflare ]; then
+    if [ "$FRESH" -eq 1 ] || grep -q '^OUTPOST_BIND_PREFIX=127.0.0.1:$' "$INSTALL_DIR/.env" 2>/dev/null; then
+      BIND_PREFIX="127.0.0.1:"
+      PUBLIC_HOST="${PUBLIC_HOST:-127.0.0.1}"
+    fi
+  fi
   ENV_TMP="$(mktemp)"
   cat > "$ENV_TMP" <<EOF
+OUTPOST_BIND_PREFIX=${BIND_PREFIX}
 OUTPOST_PORT=${PORT}
 OUTPOST_SFTP_PORT=${SFTP_PORT}
 OUTPOST_IMAGE=${IMAGE}
@@ -192,8 +249,8 @@ services:
     container_name: gaksch-outpost
     restart: unless-stopped
     ports:
-      - "${OUTPOST_PORT:-8080}:8080"
-      - "${OUTPOST_SFTP_PORT:-2022}:2022"
+      - "${OUTPOST_BIND_PREFIX:-}${OUTPOST_PORT:-8080}:8080"
+      - "${OUTPOST_BIND_PREFIX:-}${OUTPOST_SFTP_PORT:-2022}:2022"
     environment:
       - OUTPOST_LISTEN=:8080
       - OUTPOST_DATA_DIR=/data
@@ -213,8 +270,12 @@ EOF
   install_root "$COMP_TMP" "$INSTALL_DIR/docker-compose.yml" 0644
   rm -f "$COMP_TMP"
 
-  log "Pulling ${IMAGE} and starting container..."
-  (cd "$INSTALL_DIR" && $DOCKER compose pull && $DOCKER compose up -d)
+  log "Starting ${IMAGE}..."
+  if [ "$LOCAL_IMAGE" -eq 1 ]; then
+    (cd "$INSTALL_DIR" && $DOCKER compose up -d --pull never)
+  else
+    (cd "$INSTALL_DIR" && $DOCKER compose pull && $DOCKER compose up -d)
+  fi
 else
   [ "$OS" = "linux" ] || err "--binary mode is supported on Linux with systemd"
   need_cmd systemctl || err "systemd is required for --binary mode"
@@ -282,10 +343,28 @@ cat > "$UNINST_TMP" <<'UNINSTALL_EOF'
 #!/bin/sh
 set -eu
 
+# Gaksch Outpost Uninstaller
+# Usage:
+#   curl -fsSL https://outpost.gaksch.net/uninstall.sh | sh
+#   curl -fsSL https://outpost.gaksch.net/uninstall.sh | sh -s -- --purge --yes
+
 INSTALL_DIR="${OUTPOST_INSTALL_DIR:-/opt/outpost}"
 PURGE=0
 REMOVE_IMAGE=0
 ASSUME_YES=0
+
+usage() {
+  cat <<EOF
+Gaksch Outpost Uninstaller
+
+Options:
+  --dir <path>       Install directory (default: /opt/outpost)
+  --purge            Remove Outpost data (worlds, backups and SQLite DB)
+  --remove-image     Remove the Outpost Docker image
+  -y, --yes          Skip confirmation prompts
+  -h, --help         Show help
+EOF
+}
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -293,10 +372,8 @@ while [ "$#" -gt 0 ]; do
     --purge) PURGE=1; shift 1 ;;
     --remove-image) REMOVE_IMAGE=1; shift 1 ;;
     -y|--yes) ASSUME_YES=1; shift 1 ;;
-    -h|--help)
-      echo "Usage: sh uninstall.sh [--dir /opt/outpost] [--purge] [--remove-image] [-y|--yes]"
-      exit 0 ;;
-    *) echo "Unknown option: $1" >&2; exit 1 ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "Unknown option: $1" >&2; usage; exit 1 ;;
   esac
 done
 
@@ -312,9 +389,35 @@ run_root() {
   fi
 }
 
+case "$INSTALL_DIR" in
+  /*) ;;
+  *) log "Specify an absolute installation path."; exit 1 ;;
+esac
+[ -d "$INSTALL_DIR" ] && [ ! -L "$INSTALL_DIR" ] || { log "No installation at $INSTALL_DIR"; exit 1; }
+INSTALL_DIR="$(cd "$INSTALL_DIR" && pwd -P)"
+[ "$INSTALL_DIR" != / ] && [ ! -L "$INSTALL_DIR/data" ] || exit 1
+DATA="$INSTALL_DIR/data"
+COMPOSE="$INSTALL_DIR/docker-compose.yml"
+UNIT=/etc/systemd/system/outpost.service
+MODE=""
+if [ -f "$COMPOSE" ] && [ ! -L "$COMPOSE" ] &&
+    grep -Fqx '    container_name: gaksch-outpost' "$COMPOSE" &&
+    grep -Fqx "OUTPOST_HOST_DATA_DIR=$DATA" "$INSTALL_DIR/.env"; then
+  MODE=docker
+elif [ -f "$UNIT" ] && grep -Fqx "Environment=OUTPOST_DATA_DIR=$DATA" "$UNIT" &&
+    grep -Fqx 'ExecStart=/usr/local/bin/outpost' "$UNIT"; then
+  MODE=binary
+elif [ "$PURGE" -eq 1 ] && [ -f "$DATA/outpost.db" ] && [ -f "$INSTALL_DIR/.outpost-data" ] &&
+    grep -Fqx "$DATA" "$INSTALL_DIR/.outpost-data"; then
+  MODE=retained
+else
+  log "No matching Outpost installation found. Check --dir."
+  exit 1
+fi
+
 if [ "$PURGE" -eq 1 ] && [ "$ASSUME_YES" -eq 0 ]; then
   if [ -r /dev/tty ]; then
-    printf 'This will stop Outpost, remove all managed game containers, and DELETE %s (worlds, backups, DB). Continue? [y/N] ' "$INSTALL_DIR" > /dev/tty
+    printf 'This will stop Outpost, remove its game containers, and DELETE %s (worlds, backups, DB). Continue? [y/N] ' "$INSTALL_DIR" > /dev/tty
     read -r ans < /dev/tty || ans=""
     case "$ans" in
       y|Y|yes|YES) ;;
@@ -335,49 +438,56 @@ if command -v docker >/dev/null 2>&1; then
   fi
 fi
 
-if [ -n "$DOCKER" ]; then
-  if [ -f "$INSTALL_DIR/docker-compose.yml" ]; then
-    log "Stopping Docker Compose stack in $INSTALL_DIR..."
-    (cd "$INSTALL_DIR" && $DOCKER compose down) || true
+[ -n "$DOCKER" ] || { log "Start Docker before removing Outpost."; exit 1; }
+if [ "$MODE" = docker ]; then
+  # Compose project names can collide. Match the working directory too.
+  panel="$($DOCKER ps -aq --filter 'label=com.docker.compose.service=outpost' --filter "label=com.docker.compose.project.working_dir=$INSTALL_DIR" --filter 'name=^/gaksch-outpost$')"
+  if [ -n "$panel" ]; then
+    $DOCKER stop "$panel" >/dev/null
+    $DOCKER rm "$panel" >/dev/null
+  elif [ -n "$($DOCKER ps -aq --filter 'name=^/gaksch-outpost$')" ]; then
+    log "The panel belongs to a different Compose project. No files removed."
+    exit 1
   fi
-  if $DOCKER ps -aq --filter name='^/gaksch-outpost$' 2>/dev/null | grep -q .; then
-    $DOCKER rm -f gaksch-outpost >/dev/null 2>&1 || true
-  fi
+elif [ "$MODE" = binary ]; then
+  run_root systemctl disable --now outpost
+  run_root rm -f "$UNIT" /usr/local/bin/outpost
+  run_root systemctl daemon-reload
 fi
 
-if command -v systemctl >/dev/null 2>&1 && [ -f "/etc/systemd/system/outpost.service" ]; then
-  log "Stopping and removing systemd service..."
-  run_root systemctl disable --now outpost || true
-  run_root rm -f /etc/systemd/system/outpost.service
-  run_root systemctl daemon-reload || true
+# A host may run several panels. Only select bind mounts in this data tree.
+ids="$($DOCKER ps -aq --filter label=outpost.managed=true)"
+for id in $ids; do
+  src="$($DOCKER inspect --format '{{range .Mounts}}{{if and (eq .Type "bind") (eq .Destination "/data")}}{{.Source}}{{end}}{{end}}' "$id")"
+  case "$src" in
+    "$DATA/servers/"?*|"/host_mnt$DATA/servers/"?*)
+      $DOCKER stop "$id" >/dev/null
+      $DOCKER rm "$id" >/dev/null ;;
+  esac
+done
+if [ "$MODE" = docker ] && [ "$REMOVE_IMAGE" -eq 1 ]; then
+  img="$(sed -n 's/^OUTPOST_IMAGE=//p' "$INSTALL_DIR/.env" | head -n1)"
+  if [ -n "$img" ]; then $DOCKER image rm -- "$img" || log "Image retained"; fi
 fi
-run_root rm -f /usr/local/bin/outpost /usr/local/bin/outpost-ctl 2>/dev/null || true
-
-if [ -n "$DOCKER" ]; then
-  MANAGED_IDS="$($DOCKER ps -aq --filter label=outpost.managed=true 2>/dev/null || true)"
-  if [ -n "$MANAGED_IDS" ]; then
-    log "Removing Outpost-managed game containers..."
-    # shellcheck disable=SC2086
-    $DOCKER rm -f $MANAGED_IDS >/dev/null 2>&1 || true
-  fi
-  if [ "$REMOVE_IMAGE" -eq 1 ]; then
-    IMG="ghcr.io/matthewgaksch/outpost:latest"
-    if [ -f "$INSTALL_DIR/.env" ]; then
-      ENV_IMG="$(grep -E '^OUTPOST_IMAGE=' "$INSTALL_DIR/.env" | head -n1 | cut -d= -f2- || true)"
-      [ -n "$ENV_IMG" ] && IMG="$ENV_IMG"
-    fi
-    $DOCKER rmi "$IMG" >/dev/null 2>&1 || true
-  fi
+if [ -f /usr/local/bin/outpost-ctl ] && grep -Fqx "INSTALL_DIR=\"$INSTALL_DIR\"" /usr/local/bin/outpost-ctl; then
+  run_root rm -f /usr/local/bin/outpost-ctl
 fi
-
 if [ "$PURGE" -eq 1 ]; then
-  [ -d "$INSTALL_DIR" ] && run_root rm -rf "$INSTALL_DIR"
-  log "Uninstall complete. All data removed."
+  run_root rm -rf "$DATA"
+  run_root rm -f "$INSTALL_DIR/.outpost-data"
 else
-  run_root rm -f "$INSTALL_DIR/docker-compose.yml" "$INSTALL_DIR/.env" "$INSTALL_DIR/uninstall.sh" 2>/dev/null || true
-  log "Uninstall complete."
-  [ -d "$INSTALL_DIR/data" ] && log "Preserved world/database data at: $INSTALL_DIR/data (use --purge to remove)."
+  marker="$(run_root mktemp "$INSTALL_DIR/.outpost-data.XXXXXX")"
+  printf '%s\n' "$DATA" | run_root tee "$marker" >/dev/null
+  run_root chmod 0644 "$marker"
+  run_root mv -f "$marker" "$INSTALL_DIR/.outpost-data"
+  log "Preserved worlds, backups and database in $DATA."
 fi
+if [ "$MODE" = docker ]; then
+  run_root rm -f "$COMPOSE" "$INSTALL_DIR/.env" "$INSTALL_DIR/.previous-image"
+fi
+if [ "$MODE" != retained ]; then run_root rm -f "$INSTALL_DIR/uninstall.sh"; fi
+run_root rmdir "$INSTALL_DIR" 2>/dev/null || true
+log "Uninstall complete."
 UNINSTALL_EOF
 install_root "$UNINST_TMP" "$INSTALL_DIR/uninstall.sh" 0755
 rm -f "$UNINST_TMP"
@@ -390,8 +500,10 @@ set -eu
 INSTALL_DIR="${INSTALL_DIR}"
 REPO="${REPO}"
 PORT="${PORT}"
+DISTRIBUTION="${DISTRIBUTION}"
 EOF
 cat >> "$CTL_TMP" <<'CTL_EOF'
+# OUTPOST_DISTRIBUTION_HELPER
 CMD="${1:-help}"
 [ "$#" -gt 0 ] && shift
 
@@ -571,7 +683,13 @@ update_install() {
     run_root cp "$META_TMP" "$INSTALL_DIR/.previous-image"
     rm -f "$META_TMP"
 
-    if [ -n "$TARGET_VERSION" ]; then
+    LOCAL_IMAGE=0
+    if [ "$DISTRIBUTION" = cloudflare ] && [ "${CUR_IMAGE#outpost-cloudflare:}" != "$CUR_IMAGE" ]; then
+      [ -z "$TARGET_VERSION" ] || [ "$TARGET_VERSION" = latest ] || err "The preview channel only serves the latest build."
+      NEW_IMAGE="$(download_outpost_image "$DOCKER_CMD")" || err "Docker download failed. Current image retained."
+      set_env_var "OUTPOST_IMAGE" "$NEW_IMAGE"
+      LOCAL_IMAGE=1
+    elif [ -n "$TARGET_VERSION" ]; then
       case "$TARGET_VERSION" in
         latest) NEW_IMAGE="ghcr.io/${REPO}:latest" ;;
         v*) NEW_IMAGE="ghcr.io/${REPO}:${TARGET_VERSION}" ;;
@@ -580,8 +698,14 @@ update_install() {
       set_env_var "OUTPOST_IMAGE" "$NEW_IMAGE"
     fi
 
-    log "Pulling latest image and recreating container..."
-    if ! (cd "$INSTALL_DIR" && $DOCKER_CMD compose pull && $DOCKER_CMD compose up -d); then
+    log "Updating the panel container..."
+    if ! (cd "$INSTALL_DIR" && {
+      if [ "$LOCAL_IMAGE" -eq 1 ]; then
+        $DOCKER_CMD compose up -d --pull never
+      else
+        $DOCKER_CMD compose pull && $DOCKER_CMD compose up -d
+      fi
+    }); then
       log "compose pull or up failed. Attempting automatic rollback..."
       rollback_install
       exit 1
@@ -629,7 +753,7 @@ update_install() {
     run_root cp -f /usr/local/bin/outpost /usr/local/bin/outpost.prev
     staged="$(run_root mktemp /usr/local/bin/.outpost.XXXXXX)"
     run_root cp "${TMP_DIR}/${ASSET}" "$staged"
-    run_root chown root:root "$staged"
+    run_root chown 0:0 "$staged"
     run_root chmod 0755 "$staged"
     run_root mv -f "$staged" /usr/local/bin/outpost
     rm -rf "$TMP_DIR"
@@ -697,8 +821,7 @@ case "$CMD" in
 esac
 CTL_EOF
 if run_root mkdir -p /usr/local/bin 2>/dev/null; then
-  run_root cp "$CTL_TMP" /usr/local/bin/outpost-ctl
-  run_root chmod +x /usr/local/bin/outpost-ctl
+  install_root "$CTL_TMP" /usr/local/bin/outpost-ctl 0755
 fi
 rm -f "$CTL_TMP"
 
@@ -727,7 +850,7 @@ echo ""
 if [ "$READY" -eq 1 ]; then
   log "Gaksch Outpost is ready!"
 else
-  log "Outpost started (health check still warming up)."
+  err "Outpost did not become healthy within 30 seconds. Check outpost-ctl logs."
 fi
 echo "  Web UI:    http://${DISPLAY_HOST}:${PORT}"
 echo "  SFTP:      ${DISPLAY_HOST}:${SFTP_PORT}"
