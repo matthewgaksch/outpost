@@ -82,7 +82,7 @@ jobs:
           mkdir -p dist
           makensis "-DOUTPOST_VERSION=$version" "-DOUTPOST_IMAGE=$image" \
             "-DOUTPOST_WINDOWS_VERSION=$windows_version" \
-            "-DOUTPOST_OUTPUT=$PWD/dist/outpost-windows-setup.exe" scripts/windows/outpost.nsi
+            "-DOUTPOST_OUTPUT=$PWD/dist/outpost-windows-setup.exe" "$PWD/scripts/windows/outpost.nsi"
 
       - uses: actions/upload-artifact@v4
         with:
