@@ -1,0 +1,60 @@
+#Requires -Version 5.1
+# Load only the port functions. Never run setup or access the user's Docker engine.
+$ErrorActionPreference = 'Stop'
+$errors = $null
+$ast = [Management.Automation.Language.Parser]::ParseFile(
+    (Join-Path $PSScriptRoot 'install-windows.ps1'), [ref]$null, [ref]$errors)
+if ($errors) { throw ($errors -join [Environment]::NewLine) }
+foreach ($node in $ast.EndBlock.Statements) {
+    if ($node -is [Management.Automation.Language.FunctionDefinitionAst] -and
+        $node.Name -in 'Get-OutpostInstallPorts','Test-OutpostPort','Find-OutpostPort','Resolve-OutpostPorts') {
+        . ([scriptblock]::Create($node.Extent.Text))
+    }
+}
+
+function Assert-Pair($Actual, $Expected) {
+    if (($Actual -join ',') -ne $Expected) { throw "Expected $Expected but got $Actual" }
+}
+function Confirm-OutpostPorts($Message) {
+    if ($Message -notmatch 'Web panel:' -or $Message -notmatch 'SFTP:') { throw 'Missing proposed ports' }
+    return $approve
+}
+
+Assert-Pair (Get-OutpostInstallPorts @{} @{} $false) '8080,2022'
+$old = @{OUTPOST_PORT='18080'; OUTPOST_SFTP_PORT='12022'}
+Assert-Pair (Get-OutpostInstallPorts $old @{} $true) '18080,12022'
+Assert-Pair (Get-OutpostInstallPorts $old @{Port=9090} $true) '9090,12022'
+Assert-Pair (Get-OutpostInstallPorts @{OUTPOST_PORT=9988; OUTPOST_SFTP_PORT=9099} @{} $true) '9988,9099'
+try {
+    Get-OutpostInstallPorts @{} @{} $true
+    throw 'Missing settings were silently reset'
+} catch { if ($_.Exception.Message -notlike 'Saved Outpost ports are missing*') { throw } }
+
+$listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
+try {
+    $listener.Start()
+    $busy = $listener.LocalEndpoint.Port
+    if (Test-OutpostPort $busy) { throw 'Failed to detect a real TCP listener' }
+    $free = Find-OutpostPort $busy 8080
+    if (-not (Test-OutpostPort $free)) { throw 'Probe did not release the port' }
+    Assert-Pair (Resolve-OutpostPorts $busy $free @($busy) $true $false) "$busy,$free"
+    foreach ($existing in @($false, $true)) {
+        try {
+            Resolve-OutpostPorts $busy $free @() $existing $false
+            throw 'Silent install changed a busy port'
+        } catch { if ($_.Exception.Message -notlike '*-Port *-SftpPort *') { throw } }
+    }
+    $approve = $false
+    if (Resolve-OutpostPorts $busy $free @() $false $true) { throw 'Cancellation was ignored' }
+    $approve = $true
+    $pair = Resolve-OutpostPorts $busy $free @() $false $true
+    if ($pair[0] -in $busy,$free -or $pair[1] -ne $free) { throw 'Wrong web alternative' }
+    $pair = Resolve-OutpostPorts $free $busy @() $false $true
+    if ($pair[1] -in $busy,$free -or $pair[0] -ne $free) { throw 'Wrong SFTP alternative' }
+} finally { $listener.Stop() }
+
+# Make consecutive unavailable ports deterministic even on shared runners.
+function Test-OutpostPort([int]$Number) { return $Number -notin 8080,8081,2022,2023 }
+Assert-Pair (Resolve-OutpostPorts 8080 2022 @() $false $true) '8082,2024'
+Assert-Pair (Resolve-OutpostPorts 8080 2022 @(8080,2022) $true $false) '8080,2022'
+Write-Host 'Windows port tests passed'

@@ -4,12 +4,13 @@ param(
     [ValidateSet('Install', 'Uninstall', 'Start', 'Stop', 'Status', 'Logs', 'Open')]
     [string]$Action = 'Install',
     [ValidateRange(1024, 65535)]
-    [int]$Port = 18080,
+    [int]$Port = 8080,
     [ValidateRange(1024, 65535)]
-    [int]$SftpPort = 12022,
+    [int]$SftpPort = 2022,
     [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9./:@_-]*$')]
     [string]$Image = 'ghcr.io/matthewgaksch/outpost:latest',
-    [switch]$Setup
+    [switch]$Setup,
+    [switch]$PromptPorts
 )
 
 $ErrorActionPreference = 'Stop'
@@ -83,6 +84,81 @@ function Get-OutpostSettings {
         if ($saved) { return (ConvertFrom-StringData $saved) }
     }
     return @{}
+}
+
+function Get-OutpostInstallPorts($Saved, $Overrides, [bool]$Existing) {
+    if ($Existing -and (-not $Saved.ContainsKey('OUTPOST_PORT') -or -not $Saved.ContainsKey('OUTPOST_SFTP_PORT'))) {
+        throw 'Saved Outpost ports are missing. Restore the original .env before updating.'
+    }
+    $panel = if ($Existing) { [int]$Saved.OUTPOST_PORT } else { 8080 }
+    $sftp = if ($Existing) { [int]$Saved.OUTPOST_SFTP_PORT } else { 2022 }
+    if ($Overrides.ContainsKey('Port')) { $panel = $Overrides.Port }
+    if ($Overrides.ContainsKey('SftpPort')) { $sftp = $Overrides.SftpPort }
+    if ($panel -lt 1024 -or $panel -gt 65535 -or $sftp -lt 1024 -or $sftp -gt 65535 -or $panel -eq $sftp -or $sftp -eq 8080) {
+        throw 'Choose distinct TCP ports between 1024 and 65535. Port 8080 is reserved for HTTP inside the container.'
+    }
+    return $panel, $sftp
+}
+
+function Test-OutpostPort([int]$Number) {
+    $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, $Number)
+    try {
+        $listener.ExclusiveAddressUse = $true
+        $listener.Start()
+        return $true
+    } catch [Net.Sockets.SocketException] {
+        if ($_.Exception.SocketErrorCode -notin 'AddressAlreadyInUse', 'AccessDenied') { throw }
+        return $false
+    } finally {
+        $listener.Stop()
+    }
+}
+
+function Find-OutpostPort([int]$Preferred, [int]$Other) {
+    for ($offset = 1; $offset -le 1024; $offset++) {
+        $candidate = 1024 + (($Preferred - 1024 + $offset) % 64512)
+        if ($candidate -ne $Other -and $candidate -ne 8080 -and (Test-OutpostPort $candidate)) {
+            return $candidate
+        }
+    }
+    throw "No available port found near $Preferred. Choose ports with -Port and -SftpPort."
+}
+
+function Confirm-OutpostPorts($Message) {
+    Add-Type -AssemblyName System.Windows.Forms
+    return [Windows.Forms.MessageBox]::Show($Message, 'Gaksch Outpost Setup', 'YesNo',
+        'Question', 'Button2', 'DefaultDesktopOnly') -eq 'Yes'
+}
+
+function Resolve-OutpostPorts([int]$Panel, [int]$Sftp, [int[]]$Owned, [bool]$Existing, [bool]$Prompt) {
+    $busy = @()
+    if ($Panel -notin $Owned -and -not (Test-OutpostPort $Panel)) {
+        $busy += "Web panel ($Panel)"
+        $Panel = Find-OutpostPort $Panel $Sftp
+    }
+    if ($Sftp -notin $Owned -and -not (Test-OutpostPort $Sftp)) {
+        $busy += "SFTP ($Sftp)"
+        $Sftp = Find-OutpostPort $Sftp $Panel
+    }
+    if ($busy.Count) {
+        $message = "Unavailable TCP ports: $($busy -join ', ')."
+        $suggestion = "Web panel: http://127.0.0.1:$Panel`r`nSFTP: 127.0.0.1:$Sftp"
+        if ($Existing -or -not $Prompt) {
+            $message += " No settings changed. Free the ports or rerun install-windows.ps1 with -Port $Panel -SftpPort $Sftp."
+            if ($Prompt) {
+                Add-Type -AssemblyName System.Windows.Forms
+                [void][Windows.Forms.MessageBox]::Show($message, 'Gaksch Outpost Setup', 'OK',
+                    'Warning', 'Button1', 'DefaultDesktopOnly')
+                exit 2
+            }
+            throw $message
+        }
+        if (-not (Confirm-OutpostPorts "$message`r`n`r`nUse these ports instead?`r`n`r`n$suggestion")) {
+            Write-Host 'Setup cancelled. No settings changed.'
+            return
+        }
+    }
+    return $Panel, $Sftp
 }
 
 function Update-OutpostShortcuts([switch]$Remove, [int]$PreviousPort, [int]$NewPort) {
@@ -160,17 +236,14 @@ try {
             throw 'Outpost is not installed. Run install-windows.ps1 first.'
         }
         $saved = Get-OutpostSettings
-        $savedPort = if ($saved.ContainsKey('OUTPOST_PORT')) { [int]$saved.OUTPOST_PORT } else { 18080 }
-        if (-not $PSBoundParameters.ContainsKey('Port')) { $Port = $savedPort }
-        if ($saved.ContainsKey('OUTPOST_SFTP_PORT') -and -not $PSBoundParameters.ContainsKey('SftpPort')) {
-            $SftpPort = [int]$saved.OUTPOST_SFTP_PORT
-        }
+        $existingInstall = (Test-Path -LiteralPath $settingsFile) -or (Test-Path -LiteralPath $compose)
+        $Port, $SftpPort = Get-OutpostInstallPorts $saved $PSBoundParameters $existingInstall
+        $savedPort = if ($existingInstall) { [int]$saved.OUTPOST_PORT } else { $Port }
         if ($saved.ContainsKey('OUTPOST_IMAGE') -and -not $PSBoundParameters.ContainsKey('Image')) {
             $Image = $saved.OUTPOST_IMAGE
         }
-        if ($Port -lt 1024 -or $Port -gt 65535 -or $SftpPort -lt 1024 -or $SftpPort -gt 65535 -or
-            $Port -eq $SftpPort -or $Image -notmatch '^[A-Za-z0-9][A-Za-z0-9./:@_-]*$') {
-            throw 'Outpost requires a valid image and two distinct ports between 1024 and 65535.'
+        if ($Image -notmatch '^[A-Za-z0-9][A-Za-z0-9./:@_-]*$') {
+            throw 'Outpost requires a valid image.'
         }
         $url = "http://127.0.0.1:$Port"
         if ($Action -eq 'Open') {
@@ -214,6 +287,21 @@ try {
                 $previousImage = Invoke-Docker container inspect --format '{{.Image}}' $previousContainer[0]
                 $previousRunning = (Invoke-Docker container inspect --format '{{.State.Running}}' $previousContainer[0]) -eq 'true'
             }
+            # Only the verified running panel can already own the requested host ports.
+            $ownedPorts = @()
+            if ($previousRunning) {
+                $bindings = Invoke-Docker container inspect --format '{{json .NetworkSettings.Ports}}' $previousContainer[0] | ConvertFrom-Json
+                foreach ($entry in $bindings.PSObject.Properties) {
+                    if ($entry.Name -notlike '*/tcp') { continue }
+                    foreach ($binding in $entry.Value) {
+                        if ($binding.HostIp -in '127.0.0.1', '0.0.0.0') { $ownedPorts += [int]$binding.HostPort }
+                    }
+                }
+            }
+            $selection = Resolve-OutpostPorts $Port $SftpPort $ownedPorts $existingInstall $PromptPorts.IsPresent
+            if (-not $selection) { exit 2 }
+            $Port, $SftpPort = $selection
+            $url = "http://127.0.0.1:$Port"
             & $docker.Source --context desktop-linux image inspect $Image *> $null
             if ($LASTEXITCODE -ne 0 -or $Image -eq 'ghcr.io/matthewgaksch/outpost:latest') {
                 Invoke-Docker pull $Image
@@ -287,18 +375,19 @@ volumes:
                 Copy-Item -LiteralPath $PSCommandPath -Destination $installScript -Force
             }
             Update-OutpostShortcuts -PreviousPort $savedPort -NewPort $Port
-            Write-Host "Outpost is ready at $url"
+            Write-Host "Outpost is ready at $url (SFTP: 127.0.0.1:$SftpPort)"
             Write-Host "Manage it with $installScript -Action Status, Start, Stop, or Logs."
         }
         'Start' {
             Invoke-OutpostCompose up -d --no-deps outpost
             Wait-Outpost $url
-            Write-Host "Outpost is ready at $url"
+            Write-Host "Outpost is ready at $url (SFTP: 127.0.0.1:$SftpPort)"
         }
         'Stop' { Invoke-OutpostCompose stop outpost }
         'Status' {
             Invoke-OutpostCompose ps outpost
             Write-Host "Panel: $url"
+            Write-Host "SFTP: 127.0.0.1:$SftpPort"
             Write-Host "Data volume: $volume"
         }
         'Logs' { Invoke-OutpostCompose logs --tail 100 outpost }

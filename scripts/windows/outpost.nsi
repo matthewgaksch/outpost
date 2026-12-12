@@ -35,7 +35,7 @@ VIAddVersionKey /LANG=1033 "FileVersion" "${OUTPOST_VERSION}"
 VIAddVersionKey /LANG=1033 "LegalCopyright" "Copyright 2026 ${COPYRIGHT_HOLDER}"
 
 !define MUI_ABORTWARNING
-!define MUI_WELCOMEPAGE_TEXT "Setup starts Outpost using Docker Desktop and adds desktop and Start menu shortcuts.$\r$\n$\r$\nBefore continuing, start Docker Desktop with the WSL 2 backend in Linux containers mode."
+!define MUI_WELCOMEPAGE_TEXT "Setup starts Outpost using Docker Desktop and adds desktop and Start menu shortcuts.$\r$\n$\r$\nNew installations use web port 8080 and SFTP port 2022. Setup offers alternatives if needed. Updates keep your saved ports.$\r$\n$\r$\nBefore continuing, start Docker Desktop with the WSL 2 backend in Linux containers mode."
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_INSTFILES
 !define MUI_FINISHPAGE_RUN
@@ -61,8 +61,15 @@ Section "Install Outpost"
   SetOutPath "$PLUGINSDIR"
   File "${__FILEDIR__}\..\install-windows.ps1"
   DetailPrint "Starting Outpost. The first Docker image download may take a few minutes."
-  nsExec::ExecToLog '"${POWERSHELL}" -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File "$PLUGINSDIR\install-windows.ps1" -Setup -Image "${OUTPOST_IMAGE}"'
+  StrCpy $1 "-PromptPorts"
+  IfSilent 0 +2
+    StrCpy $1 ""
+  nsExec::ExecToLog '"${POWERSHELL}" -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File "$PLUGINSDIR\install-windows.ps1" -Setup $1 -Image "${OUTPOST_IMAGE}"'
   Pop $0
+  ${If} $0 == "2"
+    SetErrorLevel 2
+    Abort "Setup stopped. No ports changed."
+  ${EndIf}
   ${If} $0 != "0"
     MessageBox MB_OK|MB_ICONSTOP "Outpost could not start. Check that Docker Desktop is up to date and running Linux containers. See the installer details for the error." /SD IDOK
     SetErrorLevel 1

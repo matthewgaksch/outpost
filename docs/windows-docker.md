@@ -6,6 +6,22 @@ Install [Docker Desktop for Windows](https://docs.docker.com/desktop/setup/insta
 docker --context desktop-linux version --format '{{.Server.Os}} {{.Server.Version}}'
 ```
 
+## Choosing ports
+
+New installations use TCP 8080 for the panel and 2022 for SFTP on 127.0.0.1.
+If either port is unavailable, interactive Setup shows the proposed pair before
+making changes. Choose **Yes** to use it or **No** to cancel. The shortcuts
+and `-Action Status` reflect the selected ports.
+
+Silent Setup (`/S`) exits with an error on conflicts. PowerShell reports
+alternative values for `-Port` and `-SftpPort`. Add `-PromptPorts` to request
+the interactive dialog on a new PowerShell installation.
+
+Updates and reinstalls reuse the saved ports, including 18080 and 12022 from
+older installations. If another program takes a saved port, free it and retry
+or explicitly choose a different port with PowerShell. Manual Compose users
+should keep their existing mappings and substitute their own ports below.
+
 ## Install with PowerShell
 
 Download `install-windows.ps1` and `checksums.txt` from the same [Outpost release](https://github.com/matthewgaksch/outpost/releases). In your download folder, confirm the script's SHA-256 matches the entry in `checksums.txt`. Unblock the verified release script and run it.
@@ -16,7 +32,7 @@ Unblock-File -LiteralPath .\install-windows.ps1
 powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\install-windows.ps1
 ```
 
-Open the **Gaksch Outpost** desktop shortcut or visit [http://127.0.0.1:18080](http://127.0.0.1:18080) and create your admin account. The panel and SFTP listen on Windows loopback. You can pass `-Port`, `-SftpPort`, or `-Image` on install. For a pinned image, use the full tag from that release, such as `ghcr.io/matthewgaksch/outpost:v1.2.3` if that tag exists.
+Open the **Gaksch Outpost** desktop shortcut or visit [http://127.0.0.1:8080](http://127.0.0.1:8080) and create your admin account. The panel and SFTP listen on Windows loopback. You can pass `-Port`, `-SftpPort`, or `-Image` on install. For a pinned image, use the full tag from that release, such as `ghcr.io/matthewgaksch/outpost:v1.2.3` if that tag exists.
 
 The installed script is in `%LOCALAPPDATA%\Gaksch\Outpost`. Open PowerShell and use these commands to manage the panel.
 
@@ -49,14 +65,14 @@ services:
     image: ghcr.io/matthewgaksch/outpost:latest
     restart: unless-stopped
     ports:
-      - "127.0.0.1:18080:8080"
-      - "127.0.0.1:12022:12022"
+      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:2022:2022"
     environment:
       OUTPOST_DOCKER_HOST: unix:///var/run/docker.sock
       OUTPOST_DATA_VOLUME: gaksch-outpost-windows-data
       OUTPOST_HOST_DATA_DIR: /data
       OUTPOST_SFTP_HOST: 127.0.0.1
-      OUTPOST_SFTP_LISTEN: ":12022"
+      OUTPOST_SFTP_LISTEN: ":2022"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - data:/data
@@ -73,10 +89,10 @@ docker --context desktop-linux volume create gaksch-outpost-windows-data
 docker --context desktop-linux compose pull
 docker --context desktop-linux compose up -d
 docker --context desktop-linux compose ps
-Invoke-RestMethod http://127.0.0.1:18080/api/system/health
+Invoke-RestMethod http://127.0.0.1:8080/api/system/health
 ```
 
-Look for `status: ok` and `docker_connected: true`. Open [http://127.0.0.1:18080](http://127.0.0.1:18080). To update, pull the desired release image and run `compose up -d` again. To troubleshoot, use `docker --context desktop-linux compose logs --tail 100 outpost`.
+Look for `status: ok` and `docker_connected: true`. Open [http://127.0.0.1:8080](http://127.0.0.1:8080). To update, pull the desired release image and run `compose up -d` again. To troubleshoot, use `docker --context desktop-linux compose logs --tail 100 outpost`.
 
 ## Game access and data
 

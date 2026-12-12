@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Windows Setup now defaults to 8080 for the panel and 2022 for SFTP, offers
+  alternatives before installation if either is busy, and preserves saved
+  ports on updates and reinstalls.
 - Added per-user Windows Setup for Docker Desktop and a manual Docker guide.
 - Added Paper cross-play with Geyser and Floodgate.
 - Local Compose now binds the panel and SFTP to loopback.
