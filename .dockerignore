@@ -1,0 +1,20 @@
+# Send only build inputs to the Docker daemon.
+**
+!go.mod
+!go.sum
+!LICENSE
+!NOTICE
+!cmd/**/*.go
+!internal/**/*.go
+!web/embed.go
+!web/index.html
+!web/package.json
+!web/pnpm-lock.yaml
+!web/pnpm-workspace.yaml
+!web/tsconfig.json
+!web/vite.config.ts
+!web/src/**/*.ts
+!web/src/**/*.tsx
+!web/src/**/*.css
+**/*_test.go
+**/*.test.ts

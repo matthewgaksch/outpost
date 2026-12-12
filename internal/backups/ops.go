@@ -1,0 +1,769 @@
+package backups
+
+import (
+	"archive/tar"
+	"compress/gzip"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/matthewgaksch/outpost/internal/db"
+	"github.com/matthewgaksch/outpost/internal/files"
+	"github.com/matthewgaksch/outpost/internal/models"
+	"github.com/google/uuid"
+)
+
+const maxRestoreBytes int64 = 64 << 30
+
+// Test seams. Production leaves these at the defaults.
+var (
+	openTimeout           = 2 * time.Second
+	openRegularFile       = openWithTimeout
+	removeLocalArchive    = os.Remove
+	beforeBackupRowDelete func(string)
+)
+
+// archiveFileMode keeps a regular file executable when the tar header has any
+// execute bit, and never applies setuid, setgid, or sticky bits.
+func archiveFileMode(mode os.FileMode) os.FileMode {
+	if mode&0o111 != 0 {
+		return 0o755
+	}
+	return 0o644
+}
+
+// terrariaSaveComplete reports a finished Terraria save.
+// "Saving world data" is the start of the save and must not match.
+// Vanilla prints "Validating world save" after the world file is written.
+// TShock prints "World saved." when the save command returns.
+func terrariaSaveComplete(line string) bool {
+	if strings.Contains(line, "Validating world save") {
+		return true
+	}
+	if strings.Contains(line, "World saved") {
+		return true
+	}
+	return false
+}
+
+func (m *Manager) Create(ctx context.Context, srv *models.Server, name, notes string) (*models.Backup, error) {
+	if m.runtime == nil {
+		return m.createBody(ctx, srv, name, notes)
+	}
+	var b *models.Backup
+	err := m.runtime.WithServerLock(srv.ID, func() error {
+		var e error
+		b, e = m.createBody(ctx, srv, name, notes)
+		return e
+	})
+	return b, err
+}
+
+// CreateUnderLock creates a backup. The caller must already hold the server operation lock.
+func (m *Manager) CreateUnderLock(ctx context.Context, srv *models.Server, name, notes string) (*models.Backup, error) {
+	return m.createBody(ctx, srv, name, notes)
+}
+
+func (m *Manager) createBody(ctx context.Context, srv *models.Server, name, notes string) (*models.Backup, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(name) == "" {
+		name = "Backup " + uuid.NewString()[:8]
+	}
+	backupID := uuid.NewString()
+	backupDir := m.cfg.BackupsDir(srv.ID)
+	if err := os.MkdirAll(backupDir, 0o755); err != nil {
+		return nil, err
+	}
+	archivePath := filepath.Join(backupDir, backupID+".tar.gz")
+
+	b := &models.Backup{
+		ID:       backupID,
+		ServerID: srv.ID,
+		Name:     name,
+		Notes:    notes,
+		FilePath: archivePath,
+		Storage:  "local",
+		Status:   "creating",
+	}
+	if err := m.db.CreateBackup(b); err != nil {
+		return nil, err
+	}
+
+	// Resume is armed inside flushWorld and must run after the archive returns,
+	// including when the archive fails, the context is cancelled, or the copy panics.
+	resumed := false
+	var resumeErr error
+	resume := func() {
+		if resumed || m.runtime == nil {
+			return
+		}
+		resumed = true
+		resumeErr = m.runtime.ResumeSave(srv.ID)
+	}
+	defer resume()
+	fail := func(err error) (*models.Backup, error) {
+		resume()
+		if resumeErr != nil && !errors.Is(err, resumeErr) {
+			err = fmt.Errorf("%w; resume autosave failed and autosave may still be off: %v", err, resumeErr)
+		}
+		_ = m.db.UpdateBackupResult(b.ID, "failed", 0, "")
+		return nil, err
+	}
+
+	serverDir := m.cfg.ServerDataDir(srv.ID)
+	running := false
+	if m.runtime != nil {
+		var err error
+		running, err = m.runtime.ContainerRunning(ctx, srv)
+		if err != nil {
+			return fail(fmt.Errorf("inspect container before backup: %w", err))
+		}
+	}
+	if running {
+		if err := m.flushWorld(ctx, srv); err != nil {
+			return fail(err)
+		}
+	} else if err := files.RecoverServerDataDir(serverDir); err != nil {
+		return fail(err)
+	}
+	if err := os.MkdirAll(serverDir, 0o755); err != nil {
+		return fail(err)
+	}
+	if err := ctx.Err(); err != nil {
+		return fail(err)
+	}
+
+	// Write the gzip aside and rename it into place only after it is closed,
+	// so a download of the final path cannot observe a partial archive.
+	partial := archivePath + ".partial"
+	size, sum, err := archiveServerDir(ctx, serverDir, partial)
+	if err != nil {
+		return fail(err)
+	}
+	if err := ctx.Err(); err != nil {
+		_ = os.Remove(partial)
+		return fail(err)
+	}
+	if err := os.Rename(partial, archivePath); err != nil {
+		_ = os.Remove(partial)
+		return fail(err)
+	}
+	b.SizeBytes = size
+	b.SHA256 = sum
+
+	// Unfreeze only after the copy is finished, and before the row is marked ready.
+	resume()
+	if resumeErr != nil {
+		return fail(fmt.Errorf("failed to resume autosave; autosave is still off: %w", resumeErr))
+	}
+
+	s3Cfg := m.loadS3()
+	if !s3Cfg.Enabled {
+		if err := m.publishLocal(b, size, sum); err != nil {
+			return nil, err
+		}
+		if err := m.pruneExcessBackups(ctx, srv, b.ID); err != nil {
+			return nil, err
+		}
+		return b, nil
+	}
+
+	cli, cerr := NewS3Client(s3Cfg)
+	if cerr != nil {
+		return m.readyLocalWithWarning(ctx, srv, b, size, sum, cerr)
+	}
+	remoteKey := BuildRemoteKey(s3Cfg.Prefix, srv.ID, b.ID)
+	af, oerr := os.Open(archivePath)
+	if oerr != nil {
+		return fail(oerr)
+	}
+	uerr := cli.PutObject(ctx, remoteKey, af, size, sum)
+	_ = af.Close()
+	if uerr != nil {
+		// Keep the local tar. A failed upload must not discard the only copy.
+		return m.readyLocalWithWarning(ctx, srv, b, size, sum, uerr)
+	}
+
+	storage := "s3"
+	filePath := ""
+	if s3Cfg.KeepLocal {
+		storage = "both"
+		filePath = archivePath
+	}
+	// Commit the remote key, storage, and ready status before deleting the local file.
+	destination := s3Destination(s3Cfg)
+	if err := m.db.UpdateBackupPublished(b.ID, "ready", storage, remoteKey, destination, filePath, sum, size); err != nil {
+		if lerr := m.publishLocal(b, size, sum); lerr != nil {
+			return nil, err
+		}
+		return b, fmt.Errorf("uploaded backup to s3 but failed to record remote key %s; kept the local archive: %w", remoteKey, err)
+	}
+	b.Status = "ready"
+	b.Storage = storage
+	b.RemoteKey = remoteKey
+	b.RemoteDestination = destination
+	b.FilePath = filePath
+	b.SizeBytes = size
+	b.SHA256 = sum
+	if !s3Cfg.KeepLocal {
+		if err := removeLocalArchive(archivePath); err != nil && !os.IsNotExist(err) {
+			perr := m.pruneExcessBackups(ctx, srv, b.ID)
+			msg := fmt.Sprintf("backup %s is stored in s3 at %s; deleting the local archive failed: %v", b.ID, remoteKey, err)
+			if perr != nil {
+				return b, fmt.Errorf("%s; pruning old backups: %w", msg, perr)
+			}
+			return b, errors.New(msg)
+		}
+	}
+	if err := m.pruneExcessBackups(ctx, srv, b.ID); err != nil {
+		return nil, err
+	}
+	return b, nil
+}
+
+func (m *Manager) publishLocal(b *models.Backup, size int64, sum string) error {
+	if err := m.db.UpdateBackupResult(b.ID, "ready", size, sum); err != nil {
+		return err
+	}
+	b.Status = "ready"
+	b.SizeBytes = size
+	b.SHA256 = sum
+	if b.Storage == "" {
+		b.Storage = "local"
+	}
+	return nil
+}
+
+// readyLocalWithWarning marks the finished local archive ready and returns it with err.
+// Callers surface err without hiding the usable backup.
+func (m *Manager) readyLocalWithWarning(ctx context.Context, srv *models.Server, b *models.Backup, size int64, sum string, warn error) (*models.Backup, error) {
+	b.Storage = "local"
+	if err := m.publishLocal(b, size, sum); err != nil {
+		return nil, err
+	}
+	if err := m.pruneExcessBackups(ctx, srv, b.ID); err != nil {
+		return b, fmt.Errorf("%v; pruning old backups: %w", warn, err)
+	}
+	return b, warn
+}
+
+func (m *Manager) flushWorld(ctx context.Context, srv *models.Server) error {
+	switch srv.Game {
+	case "minecraft-java":
+		// save-on is sent by the caller after the archive returns. The hold stays armed until then.
+		m.runtime.ArmSaveResume(srv.ID, "save-on")
+		mark := m.runtime.ConsoleMark(srv.ID)
+		if err := m.runtime.SendCommand(srv.ID, "save-off"); err != nil {
+			return fmt.Errorf("save-off failed: %w", err)
+		}
+		if err := m.runtime.SendCommand(srv.ID, "save-all flush"); err != nil {
+			return fmt.Errorf("save-all flush failed: %w", err)
+		}
+		if err := m.runtime.WaitForConsoleSince(ctx, srv.ID, mark, "Saved the game", 30*time.Second); err != nil {
+			return fmt.Errorf("minecraft did not acknowledge the save: %w", err)
+		}
+	case "minecraft-bedrock":
+		m.runtime.ArmSaveResume(srv.ID, "save resume")
+		mark := m.runtime.ConsoleMark(srv.ID)
+		if err := m.runtime.SendCommand(srv.ID, "save hold"); err != nil {
+			return fmt.Errorf("save hold failed: %w", err)
+		}
+		deadline := time.Now().Add(20 * time.Second)
+		for {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := m.runtime.SendCommand(srv.ID, "save query"); err != nil {
+				return fmt.Errorf("save query failed: %w", err)
+			}
+			waitCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			err := m.runtime.WaitForConsoleSince(waitCtx, srv.ID, mark, "Data saved", 2*time.Second)
+			cancel()
+			if err == nil || m.runtimeHas(srv.ID, mark, "Files are now ready") {
+				break
+			}
+			if time.Now().After(deadline) {
+				return errors.New("bedrock did not acknowledge the save")
+			}
+		}
+	case "terraria":
+		mark := m.runtime.ConsoleMark(srv.ID)
+		if err := m.runtime.SendCommand(srv.ID, "save"); err != nil {
+			return fmt.Errorf("save failed: %w", err)
+		}
+		if err := m.runtime.WaitForConsoleMatch(ctx, srv.ID, mark, terrariaSaveComplete, 15*time.Second); err != nil {
+			return fmt.Errorf("terraria did not acknowledge the save: %w", err)
+		}
+	default:
+		return fmt.Errorf("cannot back up a running %s server safely; stop the server first", srv.Game)
+	}
+	return nil
+}
+
+func (m *Manager) runtimeHas(serverID string, mark uint64, substr string) bool {
+	if m.runtime == nil {
+		return false
+	}
+	// WaitForConsoleSince with a tiny timeout probes the buffer.
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	return m.runtime.WaitForConsoleSince(ctx, serverID, mark, substr, 20*time.Millisecond) == nil
+}
+
+func (m *Manager) pruneExcessBackups(ctx context.Context, srv *models.Server, keepID string) error {
+	if srv == nil || srv.MaxBackups <= 0 {
+		return nil
+	}
+	list, err := m.db.ListBackups(srv.ID)
+	if err != nil {
+		return err
+	}
+	var ready []models.Backup
+	for _, b := range list {
+		if b.Status == "ready" {
+			ready = append(ready, b)
+		}
+	}
+	excess := len(ready) - srv.MaxBackups
+	for i := len(ready) - 1; i >= 0 && excess > 0; i-- {
+		if ready[i].Locked || ready[i].ID == keepID {
+			continue
+		}
+		if err := m.deleteBody(ctx, srv.ID, ready[i].ID); err == nil {
+			excess--
+			continue
+		}
+		// The row is already gone when object cleanup fails. Count it so retention does not delete extra backups.
+		if _, gerr := m.db.GetBackup(ready[i].ID); errors.Is(gerr, db.ErrNotFound) {
+			excess--
+		}
+	}
+	if keepID == "" {
+		return nil
+	}
+	if _, err := m.db.GetBackup(keepID); err != nil {
+		return fmt.Errorf("backup %s was removed during retention", keepID)
+	}
+	return nil
+}
+
+func (m *Manager) Restore(ctx context.Context, srv *models.Server, backupID string) error {
+	if m.runtime == nil {
+		return m.restoreBody(ctx, srv, backupID)
+	}
+	return m.runtime.WithServerLock(srv.ID, func() error {
+		return m.restoreBody(ctx, srv, backupID)
+	})
+}
+
+func (m *Manager) restoreBody(ctx context.Context, srv *models.Server, backupID string) error {
+	b, err := m.db.GetBackup(backupID)
+	if err != nil {
+		return err
+	}
+	if b.ServerID != srv.ID {
+		return db.ErrNotFound
+	}
+	if b.Status != "ready" {
+		return errors.New("backup is not ready for restore")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	work := ctx
+	if m.runtime != nil {
+		work = m.runtime.DetachedContext()
+	}
+	if m.runtime != nil {
+		running, rerr := m.runtime.ContainerRunning(work, srv)
+		if rerr != nil {
+			return fmt.Errorf("inspect container before restore: %w", rerr)
+		}
+		st := m.runtime.GetStatus(srv.ID)
+		if running || (st != "offline" && st != "error" && st != "") {
+			if err := m.runtime.StopLocked(work, srv); err != nil {
+				return fmt.Errorf("stop server before restore: %w", err)
+			}
+		}
+		running, rerr = m.runtime.ContainerRunning(work, srv)
+		if rerr != nil {
+			return fmt.Errorf("inspect container before restore: %w", rerr)
+		}
+		if running {
+			return fmt.Errorf("server container outpost-%s is still running", srv.ID)
+		}
+	}
+
+	serverDir := m.cfg.ServerDataDir(srv.ID)
+	if err := files.RecoverServerDataDir(serverDir); err != nil {
+		return err
+	}
+	archiveToExtract, cleanup, err := m.materializeArchive(ctx, b)
+	if cleanup != nil {
+		defer cleanup()
+	}
+	if err != nil {
+		return err
+	}
+	if b.SHA256 != "" {
+		sum, err := hashFile(archiveToExtract)
+		if err != nil {
+			return err
+		}
+		if !strings.EqualFold(sum, b.SHA256) {
+			return fmt.Errorf("backup checksum mismatch")
+		}
+	}
+	st, err := os.Stat(archiveToExtract)
+	if err != nil {
+		return err
+	}
+	if st.Size() > maxRestoreBytes {
+		return fmt.Errorf("backup archive exceeds %d bytes", maxRestoreBytes)
+	}
+
+	parent := filepath.Dir(serverDir)
+	if err := os.MkdirAll(parent, 0o755); err != nil {
+		return err
+	}
+	staging, err := os.MkdirTemp(parent, ".restore-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(staging)
+	if err := extractBackupArchive(archiveToExtract, staging, maxRestoreBytes); err != nil {
+		return err
+	}
+	if err := os.Chmod(staging, 0o755); err != nil {
+		return err
+	}
+	if err := m.cfg.SetContainerDataOwner(staging); err != nil {
+		return fmt.Errorf("set restored game data ownership: %w", err)
+	}
+	return files.ReplaceServerDataDir(staging, serverDir, nil)
+}
+
+func (m *Manager) materializeArchive(ctx context.Context, b *models.Backup) (string, func(), error) {
+	if b.FilePath != "" {
+		if st, err := os.Stat(b.FilePath); err == nil && st.Mode().IsRegular() {
+			return b.FilePath, nil, nil
+		}
+	}
+	if b.RemoteKey == "" {
+		return "", nil, errors.New("backup archive not found locally or in remote storage")
+	}
+	s3Cfg, err := m.remoteS3Config(b)
+	if err != nil {
+		return "", nil, err
+	}
+	cli, err := NewS3Client(s3Cfg)
+	if err != nil {
+		return "", nil, err
+	}
+	rc, _, err := cli.GetObject(ctx, b.RemoteKey)
+	if err != nil {
+		return "", nil, err
+	}
+	defer rc.Close()
+	tmp, err := os.CreateTemp("", "outpost-restore-*.tar.gz")
+	if err != nil {
+		return "", nil, err
+	}
+	tmpPath := tmp.Name()
+	n, copyErr := io.Copy(tmp, io.LimitReader(rc, maxRestoreBytes+1))
+	closeErr := tmp.Close()
+	if copyErr != nil || closeErr != nil || n > maxRestoreBytes {
+		_ = os.Remove(tmpPath)
+		if n > maxRestoreBytes {
+			return "", nil, fmt.Errorf("backup archive exceeds %d bytes", maxRestoreBytes)
+		}
+		if copyErr != nil {
+			return "", nil, copyErr
+		}
+		return "", nil, closeErr
+	}
+	return tmpPath, func() { _ = os.Remove(tmpPath) }, nil
+}
+
+func (m *Manager) Delete(ctx context.Context, serverID, backupID string) error {
+	if m.runtime == nil {
+		return m.deleteBody(ctx, serverID, backupID)
+	}
+	return m.runtime.WithServerLock(serverID, func() error {
+		return m.deleteBody(ctx, serverID, backupID)
+	})
+}
+
+func (m *Manager) deleteBody(ctx context.Context, serverID, backupID string) error {
+	b, err := m.db.GetBackup(backupID)
+	if err != nil {
+		return err
+	}
+	if b.ServerID != serverID {
+		return db.ErrNotFound
+	}
+	if b.Locked {
+		return ErrBackupLocked
+	}
+	var s3Cfg models.BackupStorageConfig
+	var s3Err error
+	if b.RemoteKey != "" {
+		s3Cfg, s3Err = m.remoteS3Config(b)
+	}
+	if beforeBackupRowDelete != nil {
+		beforeBackupRowDelete(b.ID)
+	}
+	// Drop the unlocked row first. A lock that lands after the read then
+	// changes zero rows, and the objects stay put.
+	if err := m.db.DeleteBackupIfUnlocked(backupID); err != nil {
+		if fresh, gerr := m.db.GetBackup(backupID); gerr == nil && fresh.Locked {
+			return ErrBackupLocked
+		}
+		return err
+	}
+	var errs []error
+	if b.RemoteKey != "" {
+		if s3Err == nil {
+			var cli *S3Client
+			cli, s3Err = NewS3Client(s3Cfg)
+			if s3Err == nil {
+				s3Err = cli.DeleteObject(ctx, b.RemoteKey)
+			}
+		}
+		if s3Err != nil {
+			errs = append(errs, fmt.Errorf("backup record was deleted but removing remote object %s failed: %w", b.RemoteKey, s3Err))
+		}
+	}
+	if b.FilePath != "" {
+		if err := os.Remove(b.FilePath); err != nil && !os.IsNotExist(err) {
+			errs = append(errs, fmt.Errorf("backup record was deleted but removing the local archive failed: %w", err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func archiveServerDir(ctx context.Context, srcDir, destArchive string) (int64, string, error) {
+	if err := os.MkdirAll(filepath.Dir(destArchive), 0o755); err != nil {
+		return 0, "", err
+	}
+	f, err := os.OpenFile(destArchive, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+	if err != nil {
+		return 0, "", err
+	}
+	hasher := sha256.New()
+	mw := io.MultiWriter(f, hasher)
+	gw := gzip.NewWriter(mw)
+	tw := tar.NewWriter(gw)
+
+	err = filepath.Walk(srcDir, func(p string, info os.FileInfo, werr error) error {
+		if werr != nil {
+			return werr
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing to archive symlink %s", p)
+		}
+		rel, rerr := filepath.Rel(srcDir, p)
+		if rerr != nil || rel == "." {
+			return rerr
+		}
+		hdr, herr := tar.FileInfoHeader(info, "")
+		if herr != nil {
+			return herr
+		}
+		hdr.Name = filepath.ToSlash(rel)
+		if info.IsDir() {
+			return tw.WriteHeader(hdr)
+		}
+		if !info.Mode().IsRegular() {
+			return nil
+		}
+		snap, size, serr := snapshotRegular(p)
+		if serr != nil {
+			return fmt.Errorf("reading %s: %w", p, serr)
+		}
+		defer os.Remove(snap)
+		hdr.Size = size
+		if err := tw.WriteHeader(hdr); err != nil {
+			return err
+		}
+		sf, err := os.Open(snap)
+		if err != nil {
+			return err
+		}
+		_, copyErr := io.Copy(tw, sf)
+		_ = sf.Close()
+		return copyErr
+	})
+
+	if closeErr := tw.Close(); err == nil {
+		err = closeErr
+	}
+	if closeErr := gw.Close(); err == nil {
+		err = closeErr
+	}
+	if closeErr := f.Sync(); err == nil {
+		err = closeErr
+	}
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		_ = os.Remove(destArchive)
+		return 0, "", err
+	}
+	stat, err := os.Stat(destArchive)
+	if err != nil {
+		return 0, "", err
+	}
+	return stat.Size(), hex.EncodeToString(hasher.Sum(nil)), nil
+}
+
+func snapshotRegular(path string) (string, int64, error) {
+	in, err := openRegularFile(path, openTimeout)
+	if err != nil {
+		return "", 0, err
+	}
+	defer in.Close()
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".snap-*")
+	if err != nil {
+		tmp, err = os.CreateTemp("", "outpost-snap-*")
+		if err != nil {
+			return "", 0, err
+		}
+	}
+	n, copyErr := io.Copy(tmp, in)
+	syncErr := tmp.Sync()
+	closeErr := tmp.Close()
+	if copyErr != nil || syncErr != nil || closeErr != nil {
+		_ = os.Remove(tmp.Name())
+		if copyErr != nil {
+			return "", 0, copyErr
+		}
+		if syncErr != nil {
+			return "", 0, syncErr
+		}
+		return "", 0, closeErr
+	}
+	return tmp.Name(), n, nil
+}
+
+func openWithTimeout(path string, timeout time.Duration) (*os.File, error) {
+	type result struct {
+		f   *os.File
+		err error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		f, err := os.Open(path)
+		ch <- result{f, err}
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case r := <-ch:
+		return r.f, r.err
+	case <-timer.C:
+		go func() {
+			r := <-ch
+			if r.f != nil {
+				_ = r.f.Close()
+			}
+		}()
+		return nil, fmt.Errorf("timed out opening %s", path)
+	}
+}
+
+func extractBackupArchive(archivePath, destDir string, maxBytes int64) error {
+	f, err := os.Open(archivePath)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	gw, err := gzip.NewReader(f)
+	if err != nil {
+		return err
+	}
+	defer gw.Close()
+	tr := tar.NewReader(gw)
+	var total int64
+	for {
+		hdr, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if hdr.Typeflag == tar.TypeSymlink || hdr.Typeflag == tar.TypeLink {
+			continue
+		}
+		target, err := files.SafeJoin(destDir, hdr.Name)
+		if err != nil {
+			return fmt.Errorf("unsafe backup entry %q: %w", hdr.Name, err)
+		}
+		if hdr.Typeflag == tar.TypeDir {
+			if err := os.MkdirAll(target, 0o755); err != nil {
+				return err
+			}
+			continue
+		}
+		if hdr.Typeflag != tar.TypeReg {
+			continue
+		}
+		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+			return err
+		}
+		if total+hdr.Size > maxBytes {
+			return fmt.Errorf("backup extract exceeds %d bytes", maxBytes)
+		}
+		mode := archiveFileMode(hdr.FileInfo().Mode())
+		out, err := os.OpenFile(target, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
+		if err != nil {
+			return err
+		}
+		n, copyErr := io.Copy(out, io.LimitReader(tr, hdr.Size))
+		closeErr := out.Close()
+		total += n
+		if copyErr != nil {
+			return copyErr
+		}
+		if closeErr != nil {
+			return closeErr
+		}
+		if n != hdr.Size {
+			return fmt.Errorf("short backup entry %s", hdr.Name)
+		}
+		// Chmod defeats umask and drops setuid/setgid. Execute bits become 0755.
+		if err := os.Chmod(target, mode); err != nil {
+			return err
+		}
+	}
+}
+
+func hashFile(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}

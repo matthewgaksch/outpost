@@ -1,0 +1,58 @@
+package api
+
+import (
+	"net/http"
+	"testing"
+)
+
+func TestCrossplayCreationReservesBothPorts(t *testing.T) {
+	panel, client, base := newTestAPI(t)
+	resp, session := doJSONReq(t, client, "POST", base+"/api/auth/setup", "", map[string]string{
+		"username": "admin", "email": "admin@example.test", "password": "fixture-password",
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("test setup = %d", resp.StatusCode)
+	}
+	token := session["token"].(string)
+	resp, _ = doJSONReq(t, client, "POST", base+"/api/servers", token, map[string]any{
+		"name": "Bedrock only", "game": "minecraft-bedrock", "variant": "bds", "version": "LATEST",
+		"port": 19132, "start_now": false, "accept_eula": true,
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("reserve 19132/udp = %d", resp.StatusCode)
+	}
+	resp, result := doJSONReq(t, client, "POST", base+"/api/servers", token, map[string]any{
+		"name": "Cross-play test", "crossplay": true, "accept_eula": true, "start_now": false,
+		"config": map[string]string{"online-mode": "false"},
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("cross-play creation = %d: %v", resp.StatusCode, result)
+	}
+	id := result["id"].(string)
+	srv, err := panel.db.GetServer(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if srv.Game != "minecraft-java" || srv.Variant != "paper" || srv.Version != "26.3" || srv.Port != 25565 || srv.Protocol != "tcp" {
+		t.Fatalf("incorrect Java server settings: %+v", srv)
+	}
+	if srv.GeyserPort != 19133 || len(srv.ExtraPorts) != 1 || srv.ExtraPorts[0].Port != 19133 || srv.ExtraPorts[0].Protocol != "both" {
+		t.Fatalf("incorrect Bedrock allocation: %+v", srv)
+	}
+	drv, err := panel.games.Get(srv.Game)
+	if err != nil {
+		t.Fatal(err)
+	}
+	values, err := drv.ReadConfig(panel.cfg.ServerDataDir(id))
+	if err != nil || values["online-mode"] != "true" || values["enforce-secure-profile"] != "false" {
+		t.Fatalf("incorrect managed Java authentication settings: %v, %v", values, err)
+	}
+	resp, _ = doJSONReq(t, client, "PUT", base+"/api/servers/"+id, token, map[string]any{"extra_ports": []any{}})
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("managed Bedrock port could be removed: %d", resp.StatusCode)
+	}
+	resp, _ = doJSONReq(t, client, "POST", base+"/api/servers/"+id+"/software", token, map[string]string{"variant": "vanilla"})
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("managed Paper could be switched to Vanilla: %d", resp.StatusCode)
+	}
+}

@@ -1,0 +1,1089 @@
+package api
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+
+	"github.com/matthewgaksch/outpost/internal/auth"
+	"github.com/matthewgaksch/outpost/internal/db"
+	"github.com/matthewgaksch/outpost/internal/docker"
+	"github.com/matthewgaksch/outpost/internal/files"
+	"github.com/matthewgaksch/outpost/internal/games"
+	"github.com/matthewgaksch/outpost/internal/models"
+	"github.com/google/uuid"
+)
+
+type ServerView struct {
+	models.Server
+	Stats        *docker.ContainerStats     `json:"stats,omitempty"`
+	DiskBytes    int64                      `json:"disk_bytes"`
+	Permissions  []string                   `json:"permissions"`
+	PendingPower *docker.PendingPowerAction `json:"pending_power,omitempty"`
+}
+
+func (s *Server) toServerView(u *models.User, srv models.Server) ServerView {
+	if s.runtime != nil {
+		srv.Status = s.runtime.GetStatus(srv.ID)
+	}
+	var stats *docker.ContainerStats
+	if s.runtime != nil {
+		stats = s.runtime.GetStats(srv.ID)
+	}
+	var pendingPower *docker.PendingPowerAction
+	if s.runtime != nil {
+		pendingPower = s.runtime.GetPendingPower(srv.ID)
+	}
+	perms, _ := auth.EffectivePermissions(s.db, u, &srv)
+	diskBytes := s.getCachedDiskSize(srv.ID)
+	return ServerView{
+		Server:       srv,
+		Stats:        stats,
+		DiskBytes:    diskBytes,
+		Permissions:  perms,
+		PendingPower: pendingPower,
+	}
+}
+
+func (s *Server) handleListGames(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"games":       s.games.ListMeta(),
+		"permissions": auth.AllPermissions,
+	})
+}
+
+func (s *Server) handleGameVersions(w http.ResponseWriter, r *http.Request) {
+	gameID := r.PathValue("game")
+	variant := r.URL.Query().Get("variant")
+	drv, err := s.games.Get(gameID)
+	if err != nil {
+		writeError(w, http.StatusNotFound, err.Error())
+		return
+	}
+	versions, err := drv.ListVersions(r.Context(), variant)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"versions": versions})
+}
+
+func (s *Server) handleListServers(w http.ResponseWriter, r *http.Request) {
+	u := userFromCtx(r.Context())
+	var list []models.Server
+	var err error
+	if u.Role == models.RoleAdmin {
+		list, err = s.db.ListServers()
+	} else {
+		list, err = s.db.ListServersForUser(u.ID)
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	views := make([]ServerView, 0, len(list))
+	for _, srv := range list {
+		views = append(views, s.toServerView(u, srv))
+	}
+	writeJSON(w, http.StatusOK, views)
+}
+
+func (s *Server) handleCreateServer(w http.ResponseWriter, r *http.Request) {
+	u := userFromCtx(r.Context())
+	var req struct {
+		Name        string                  `json:"name"`
+		Game        string                  `json:"game"`
+		Variant     string                  `json:"variant"`
+		Version     string                  `json:"version"`
+		Port        int                     `json:"port"`
+		ExtraPorts  []models.PortAllocation `json:"extra_ports"`
+		Crossplay   bool                    `json:"crossplay"`
+		MemoryMB    int                     `json:"memory_mb"`
+		CPULimit    float64                 `json:"cpu_limit"`
+		MaxBackups  int                     `json:"max_backups"`
+		JavaVersion string                  `json:"java_version"`
+		ExtraArgs   string                  `json:"extra_args"`
+		AutoUpdate  bool                    `json:"auto_update"`
+		AutoStart   bool                    `json:"auto_start"`
+		StartNow    bool                    `json:"start_now"`
+		AcceptEULA  bool                    `json:"accept_eula"`
+		Config      map[string]string       `json:"config"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON")
+		return
+	}
+	req.Name = strings.TrimSpace(req.Name)
+	if req.Name == "" {
+		writeError(w, http.StatusBadRequest, "server name is required")
+		return
+	}
+	if req.Crossplay {
+		if (req.Game != "" && req.Game != "minecraft-java") ||
+			(req.Variant != "" && req.Variant != "paper") ||
+			(req.Version != "" && req.Version != games.CrossplayPaperVersion) ||
+			(req.JavaVersion != "" && req.JavaVersion != "25") {
+			writeError(w, http.StatusBadRequest, "managed cross-play requires Paper "+games.CrossplayPaperVersion+" with Java 25")
+			return
+		}
+		req.Game, req.Variant, req.Version = "minecraft-java", "paper", games.CrossplayPaperVersion
+		if req.Config == nil {
+			req.Config = make(map[string]string)
+		}
+		req.Config["online-mode"] = "true"
+		req.Config["enforce-secure-profile"] = "false"
+	}
+	if (req.Game == "minecraft-java" || req.Game == "minecraft-bedrock") && !req.AcceptEULA {
+		writeError(w, http.StatusBadRequest, "you must accept the Minecraft EULA to create a Minecraft server")
+		return
+	}
+	drv, err := s.games.Get(req.Game)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	meta := drv.Meta()
+	if req.Variant == "" && len(meta.Variants) > 0 {
+		req.Variant = meta.Variants[0].ID
+	}
+	if req.Version == "" {
+		vers, _ := drv.ListVersions(r.Context(), req.Variant)
+		if len(vers) > 0 {
+			req.Version = vers[0].Version
+		}
+	}
+	s.portsMu.Lock()
+	defer s.portsMu.Unlock()
+	port := req.Port
+	if port <= 0 {
+		port, err = s.db.NextAvailablePort(meta.DefaultPort, meta.Protocol)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "failed to allocate game port")
+			return
+		}
+	}
+	if err := s.validatePort(port, meta.Protocol, ""); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	memMB := req.MemoryMB
+	if memMB == 0 {
+		if meta.DefaultMemoryMB > 0 {
+			memMB = meta.DefaultMemoryMB
+		} else {
+			memMB = 2048
+		}
+	}
+	if memMB < 512 || memMB > 262144 {
+		writeError(w, http.StatusBadRequest, "memory_mb must be between 512 and 262144")
+		return
+	}
+	cpuLimit := req.CPULimit
+	if cpuLimit == 0 {
+		cpuLimit = 2.0
+	}
+	if cpuLimit < 0.25 || cpuLimit > 128 {
+		writeError(w, http.StatusBadRequest, "cpu_limit must be between 0.25 and 128")
+		return
+	}
+	if req.MaxBackups < 0 || req.MaxBackups > 1000 {
+		writeError(w, http.StatusBadRequest, "max_backups must be between 0 and 1000")
+		return
+	}
+
+	extraPorts := req.ExtraPorts
+	if extraPorts == nil && len(meta.DefaultExtraPorts) > 0 {
+		extraPorts = make([]models.PortAllocation, 0, len(meta.DefaultExtraPorts))
+		usedLocal := map[string]bool{fmt.Sprintf("%d/%s", port, meta.Protocol): true}
+		for _, dp := range meta.DefaultExtraPorts {
+			proto := dp.Protocol
+			if proto == "" {
+				proto = "tcp"
+			}
+			p, _ := s.db.NextAvailablePort(dp.Port, proto)
+			for p == port || usedLocal[fmt.Sprintf("%d/%s", p, proto)] {
+				p++
+			}
+			usedLocal[fmt.Sprintf("%d/%s", p, proto)] = true
+			extraPorts = append(extraPorts, models.PortAllocation{
+				Port:     p,
+				Protocol: proto,
+				Label:    dp.Label,
+			})
+		}
+	}
+	validatedExtra, err := s.validateExtraPorts(extraPorts, port, meta.Protocol, "")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	geyserPort := 0
+	if req.Crossplay {
+		geyserPort, err = s.allocateGeyserPort(port, validatedExtra)
+		if err != nil {
+			writeError(w, http.StatusConflict, err.Error())
+			return
+		}
+		validatedExtra = append(validatedExtra, models.PortAllocation{Port: geyserPort, Protocol: "both", Label: "Bedrock (Geyser)"})
+	}
+
+	shortID, err := auth.NewShortID()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to allocate server id")
+		return
+	}
+	if err := games.ValidateGameVersion(req.Version); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := games.ValidateGameVersion(req.Variant); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	srv := &models.Server{
+		ID:          uuid.NewString(),
+		ShortID:     shortID,
+		Name:        req.Name,
+		Game:        req.Game,
+		Variant:     req.Variant,
+		Version:     req.Version,
+		AutoUpdate:  req.AutoUpdate,
+		AutoStart:   req.AutoStart,
+		Port:        port,
+		Protocol:    meta.Protocol,
+		ExtraPorts:  validatedExtra,
+		GeyserPort:  geyserPort,
+		MemoryMB:    memMB,
+		CPULimit:    cpuLimit,
+		MaxBackups:  req.MaxBackups,
+		JavaVersion: req.JavaVersion,
+		ExtraArgs:   req.ExtraArgs,
+		EnvJSON:     "{}",
+		Status:      "offline",
+		OwnerID:     u.ID,
+	}
+
+	dataDir := s.cfg.ServerDataDir(srv.ID)
+	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if len(req.Config) > 0 {
+		if err := drv.WriteConfig(dataDir, req.Config); err != nil {
+			_ = os.RemoveAll(dataDir)
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	}
+	if err := s.cfg.SetContainerDataOwner(dataDir); err != nil {
+		_ = os.RemoveAll(dataDir)
+		writeError(w, http.StatusInternalServerError, "set game data ownership: "+err.Error())
+		return
+	}
+
+	if err := s.db.CreateServer(srv); err != nil {
+		_ = os.RemoveAll(dataDir)
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.recordAudit(u, srv.ID, "server.create", srv.Game+"/"+srv.Variant+" "+srv.Version)
+
+	if req.StartNow && s.runtime != nil {
+		srvCopy := *srv
+		go func() {
+			_ = s.runtime.Start(context.Background(), &srvCopy)
+		}()
+	}
+
+	writeJSON(w, http.StatusCreated, s.toServerView(u, *srv))
+}
+
+func (s *Server) handleGetServer(w http.ResponseWriter, r *http.Request) {
+	u, srv, ok := s.loadServerWithPerm(w, r, "")
+	if !ok {
+		return
+	}
+	writeJSON(w, http.StatusOK, s.toServerView(u, *srv))
+}
+
+func (s *Server) handleUpdateServer(w http.ResponseWriter, r *http.Request) {
+	u, srv, ok := s.loadServerWithPerm(w, r, auth.PermSettings)
+	if !ok {
+		return
+	}
+	var req struct {
+		Name        *string                  `json:"name"`
+		Port        *int                     `json:"port"`
+		ExtraPorts  *[]models.PortAllocation `json:"extra_ports"`
+		MemoryMB    *int                     `json:"memory_mb"`
+		CPULimit    *float64                 `json:"cpu_limit"`
+		MaxBackups  *int                     `json:"max_backups"`
+		JavaVersion *string                  `json:"java_version"`
+		ExtraArgs   *string                  `json:"extra_args"`
+		AutoUpdate  *bool                    `json:"auto_update"`
+		AutoStart   *bool                    `json:"auto_start"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON")
+		return
+	}
+
+	isAdmin := u.Role == models.RoleAdmin
+	if !isAdmin && (req.Port != nil || req.ExtraPorts != nil || req.MemoryMB != nil || req.CPULimit != nil || req.MaxBackups != nil || req.JavaVersion != nil || req.ExtraArgs != nil) {
+		writeError(w, http.StatusForbidden, "only administrators can modify server resources, ports, retention, or JVM flags")
+		return
+	}
+	s.portsMu.Lock()
+	defer s.portsMu.Unlock()
+	srv, err := s.db.GetServer(srv.ID)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "server not found")
+		return
+	}
+
+	if req.Name != nil && strings.TrimSpace(*req.Name) != "" {
+		srv.Name = strings.TrimSpace(*req.Name)
+	}
+	portChanged := false
+	if req.Port != nil && *req.Port != srv.Port {
+		if err := s.validatePort(*req.Port, srv.Protocol, srv.ID); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		srv.Port = *req.Port
+		portChanged = true
+	}
+	if req.ExtraPorts != nil {
+		validatedExtra, err := s.validateExtraPorts(*req.ExtraPorts, srv.Port, srv.Protocol, srv.ID)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		srv.ExtraPorts = validatedExtra
+	} else if portChanged && len(srv.ExtraPorts) > 0 {
+		validatedExtra, err := s.validateExtraPorts(srv.ExtraPorts, srv.Port, srv.Protocol, srv.ID)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		srv.ExtraPorts = validatedExtra
+	}
+	if srv.GeyserPort != 0 {
+		managedPort := false
+		for _, ep := range srv.ExtraPorts {
+			if ep.Port == srv.GeyserPort && ep.Protocol == "both" {
+				managedPort = true
+				break
+			}
+		}
+		if !managedPort {
+			writeError(w, http.StatusBadRequest, "the managed Bedrock port must use both TCP and UDP")
+			return
+		}
+		if req.JavaVersion != nil && *req.JavaVersion != "" && *req.JavaVersion != "25" {
+			writeError(w, http.StatusBadRequest, "managed cross-play requires Java 25")
+			return
+		}
+	}
+	if req.MemoryMB != nil {
+		if *req.MemoryMB < 512 || *req.MemoryMB > 262144 {
+			writeError(w, http.StatusBadRequest, "memory_mb must be between 512 and 262144")
+			return
+		}
+		srv.MemoryMB = *req.MemoryMB
+	}
+	if req.CPULimit != nil {
+		if *req.CPULimit < 0.25 || *req.CPULimit > 128 {
+			writeError(w, http.StatusBadRequest, "cpu_limit must be between 0.25 and 128")
+			return
+		}
+		srv.CPULimit = *req.CPULimit
+	}
+	if req.MaxBackups != nil {
+		if *req.MaxBackups < 0 || *req.MaxBackups > 1000 {
+			writeError(w, http.StatusBadRequest, "max_backups must be between 0 and 1000")
+			return
+		}
+		srv.MaxBackups = *req.MaxBackups
+	}
+	if req.JavaVersion != nil {
+		srv.JavaVersion = *req.JavaVersion
+	}
+	if req.ExtraArgs != nil {
+		srv.ExtraArgs = *req.ExtraArgs
+	}
+	if req.AutoUpdate != nil {
+		srv.AutoUpdate = *req.AutoUpdate
+	}
+	if req.AutoStart != nil {
+		srv.AutoStart = *req.AutoStart
+	}
+
+	if err := s.db.UpdateServer(srv); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if portChanged {
+		s.syncServerPortToConfig(srv)
+	}
+	s.recordAudit(u, srv.ID, "server.update", srv.Name)
+	writeJSON(w, http.StatusOK, s.toServerView(u, *srv))
+}
+
+func (s *Server) handleDeleteServer(w http.ResponseWriter, r *http.Request) {
+	u, srv, ok := s.loadServerWithPerm(w, r, auth.PermSettings)
+	if !ok {
+		return
+	}
+	if u.Role != models.RoleAdmin && srv.OwnerID != u.ID {
+		writeError(w, http.StatusForbidden, "only the owner or an admin can delete a server")
+		return
+	}
+	if s.runtime != nil {
+		if err := s.runtime.RemoveServerContainer(s.runtime.DetachedContext(), srv); err != nil {
+			writeError(w, http.StatusConflict, "failed to remove the server container: "+err.Error())
+			return
+		}
+	}
+	if list, err := s.db.ListSchedules(srv.ID); err == nil && s.scheduler != nil {
+		for _, sc := range list {
+			s.scheduler.RemoveSchedule(sc.ID)
+		}
+	}
+	if s.backups != nil {
+		s.backups.DeleteAllForServer(r.Context(), srv.ID)
+	}
+	_ = os.RemoveAll(s.cfg.ServerDataDir(srv.ID))
+	_ = os.RemoveAll(s.cfg.BackupsDir(srv.ID))
+	_ = os.Remove(s.cfg.ServerBannerPath(srv.ID))
+
+	if err := s.db.DeleteServer(srv.ID); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.recordAudit(u, "", "server.delete", srv.Name+" ("+srv.ID+")")
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleServerPower(w http.ResponseWriter, r *http.Request) {
+	u, srv, ok := s.loadServerWithPerm(w, r, auth.PermPower)
+	if !ok {
+		return
+	}
+	var req struct {
+		Action            string `json:"action"` // start | stop | restart | kill | cancel
+		DelaySeconds      int    `json:"delay_seconds"`
+		Message           string `json:"message"`
+		FinalMessage      string `json:"final_message"`
+		CommandPrefix     string `json:"command_prefix"`
+		AnnounceIntervals []int  `json:"announce_intervals"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON")
+		return
+	}
+	if s.runtime == nil {
+		writeError(w, http.StatusServiceUnavailable, "runtime not initialized")
+		return
+	}
+	req.CommandPrefix = strings.ReplaceAll(strings.ReplaceAll(req.CommandPrefix, "\r", ""), "\n", "")
+	if strings.TrimSpace(req.CommandPrefix) != "" && !auth.HasPermission(s.db, u, srv, auth.PermConsoleWrite) {
+		writeError(w, http.StatusForbidden, "missing permission: console.write")
+		return
+	}
+	if req.DelaySeconds < 0 || req.DelaySeconds > 86400 {
+		writeError(w, http.StatusBadRequest, "delay_seconds must be between 0 and 86400")
+		return
+	}
+
+	srvCopy := *srv
+	switch req.Action {
+	case "start":
+		go func() { _ = s.runtime.Start(context.Background(), &srvCopy) }()
+	case "stop", "restart":
+		if req.DelaySeconds > 0 {
+			pending, err := s.runtime.SchedulePower(&srvCopy, docker.SchedulePowerOptions{
+				Action:            req.Action,
+				DelaySeconds:      req.DelaySeconds,
+				Message:           req.Message,
+				FinalMessage:      req.FinalMessage,
+				CommandPrefix:     req.CommandPrefix,
+				AnnounceIntervals: req.AnnounceIntervals,
+			})
+			if err != nil {
+				writeError(w, http.StatusConflict, err.Error())
+				return
+			}
+			s.recordAudit(u, srv.ID, "server.power", fmt.Sprintf("%s (delay=%ds)", req.Action, req.DelaySeconds))
+			writeJSON(w, http.StatusAccepted, map[string]any{
+				"action":  req.Action,
+				"pending": pending,
+			})
+			return
+		}
+		if req.Action == "stop" {
+			go func() { _ = s.runtime.Stop(context.Background(), &srvCopy) }()
+		} else {
+			go func() { _ = s.runtime.Restart(context.Background(), &srvCopy) }()
+		}
+	case "cancel":
+		cancelled := s.runtime.CancelPendingPower(srv.ID)
+		s.recordAudit(u, srv.ID, "server.power", "cancel")
+		writeJSON(w, http.StatusOK, map[string]any{
+			"action":    "cancel",
+			"cancelled": cancelled,
+		})
+		return
+	case "kill":
+		if err := s.runtime.Kill(r.Context(), &srvCopy); err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	default:
+		writeError(w, http.StatusBadRequest, "invalid power action")
+		return
+	}
+	s.recordAudit(u, srv.ID, "server.power", req.Action)
+	writeJSON(w, http.StatusAccepted, map[string]string{"action": req.Action})
+}
+
+func (s *Server) handleServerCommand(w http.ResponseWriter, r *http.Request) {
+	_, srv, ok := s.loadServerWithPerm(w, r, auth.PermConsoleWrite)
+	if !ok {
+		return
+	}
+	var req struct {
+		Command string `json:"command"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON")
+		return
+	}
+	if err := s.runtime.SendCommand(srv.ID, req.Command); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleCheckUpdate(w http.ResponseWriter, r *http.Request) {
+	_, srv, ok := s.loadServerWithPerm(w, r, auth.PermSettings)
+	if !ok {
+		return
+	}
+	resolved, avail, err := s.updater.CheckServer(r.Context(), srv)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"installed_build":  srv.InstalledBuild,
+		"latest_build":     resolved.BuildID,
+		"update_available": avail,
+	})
+}
+
+func (s *Server) handleApplyUpdate(w http.ResponseWriter, r *http.Request) {
+	u, srv, ok := s.loadServerWithPerm(w, r, auth.PermSettings)
+	if !ok {
+		return
+	}
+	if err := s.updater.ApplyUpdate(r.Context(), srv); err != nil {
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	updated, _ := s.db.GetServer(srv.ID)
+	if updated == nil {
+		updated = srv
+	}
+	s.recordAudit(u, srv.ID, "server.update_apply", updated.InstalledBuild)
+	writeJSON(w, http.StatusOK, s.toServerView(u, *updated))
+}
+
+func (s *Server) handleSwitchSoftware(w http.ResponseWriter, r *http.Request) {
+	u, srv, ok := s.loadServerWithPerm(w, r, auth.PermSettings)
+	if !ok {
+		return
+	}
+	var req struct {
+		Variant string `json:"variant"`
+		Version string `json:"version"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON")
+		return
+	}
+	if err := games.ValidateGameVersion(req.Version); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := games.ValidateGameVersion(req.Variant); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if srv.GeyserPort != 0 {
+		writeError(w, http.StatusBadRequest, "managed cross-play uses Paper "+games.CrossplayPaperVersion+"; use Updates to install newer builds")
+		return
+	}
+	work := context.Background()
+	if s.runtime != nil {
+		work = s.runtime.DetachedContext()
+	}
+	applySwitch := func() error {
+		wasRunning := false
+		if s.runtime != nil {
+			st := s.runtime.GetStatus(srv.ID)
+			wasRunning = st == "running" || st == "starting"
+			if wasRunning {
+				if err := s.runtime.StopLocked(work, srv); err != nil {
+					return err
+				}
+			}
+		}
+		if req.Variant != "" {
+			srv.Variant = req.Variant
+		}
+		if req.Version != "" {
+			srv.Version = req.Version
+		}
+		prevBuild := srv.InstalledBuild
+		srv.InstalledBuild = ""
+		srv.LatestBuild = ""
+		if games.IsSteamCMDGame(srv.Game) {
+			_ = os.MkdirAll(s.cfg.ServerDataDir(srv.ID), 0o755)
+			_ = os.WriteFile(filepath.Join(s.cfg.ServerDataDir(srv.ID), games.SteamForceUpdateSentinel), []byte("1"), 0o644)
+		}
+		if err := s.db.UpdateServer(srv); err != nil {
+			return err
+		}
+		if wasRunning && s.runtime != nil {
+			if err := s.runtime.StartLocked(work, srv); err != nil {
+				srv.InstalledBuild = prevBuild
+				_ = s.db.UpdateServerBuilds(srv.ID, prevBuild, srv.LatestBuild)
+				_ = s.runtime.StartLocked(work, srv)
+				return err
+			}
+		}
+		return nil
+	}
+	var switchErr error
+	if s.runtime != nil {
+		switchErr = s.runtime.WithServerLock(srv.ID, applySwitch)
+	} else {
+		switchErr = applySwitch()
+	}
+	if switchErr != nil {
+		writeError(w, http.StatusConflict, switchErr.Error())
+		return
+	}
+	if err := s.db.UpdateServer(srv); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.recordAudit(u, srv.ID, "server.software_switch", srv.Variant+" "+srv.Version)
+	writeJSON(w, http.StatusOK, s.toServerView(u, *srv))
+}
+
+func (s *Server) handleServerActivity(w http.ResponseWriter, r *http.Request) {
+	_, srv, ok := s.loadServerWithPerm(w, r, "")
+	if !ok {
+		return
+	}
+	limit := 50
+	if raw := r.URL.Query().Get("limit"); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			limit = n
+		}
+	}
+	offset := 0
+	if raw := r.URL.Query().Get("offset"); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n >= 0 {
+			offset = n
+		}
+	}
+	logs, err := s.db.ListServerAuditLogs(srv.ID, limit, offset)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if logs == nil {
+		logs = []models.AuditLog{}
+	}
+	writeJSON(w, http.StatusOK, logs)
+}
+
+func (s *Server) handleReinstallServer(w http.ResponseWriter, r *http.Request) {
+	u, srv, ok := s.loadServerWithPerm(w, r, auth.PermSettings)
+	if !ok {
+		return
+	}
+	var req struct {
+		WipeFiles bool `json:"wipe_files"`
+		StartNow  bool `json:"start_now"`
+	}
+	if err := decodeJSON(r, &req); err != nil && !errors.Is(err, io.EOF) {
+		writeError(w, http.StatusBadRequest, "invalid JSON")
+		return
+	}
+	if req.WipeFiles && u.Role != models.RoleAdmin && srv.OwnerID != u.ID {
+		writeError(w, http.StatusForbidden, "only the server owner or an admin can wipe server files during reinstall")
+		return
+	}
+	work := context.Background()
+	if s.runtime != nil {
+		work = s.runtime.DetachedContext()
+	}
+	reinstall := func() error {
+		if s.runtime != nil {
+			st := s.runtime.GetStatus(srv.ID)
+			if st == "running" || st == "starting" {
+				if err := s.runtime.StopLocked(work, srv); err != nil {
+					return err
+				}
+			}
+			running, rerr := s.runtime.ContainerRunning(work, srv)
+			if rerr != nil {
+				return rerr
+			}
+			if running {
+				return errors.New("server container is still running")
+			}
+			if err := s.runtime.ReleaseContainerLocked(work, srv); err != nil {
+				return err
+			}
+		}
+		dataDir := s.cfg.ServerDataDir(srv.ID)
+		if err := files.RecoverServerDataDir(dataDir); err != nil {
+			return err
+		}
+		if req.WipeFiles {
+			staging, err := os.MkdirTemp(filepath.Dir(dataDir), ".wipe-")
+			if err != nil {
+				return err
+			}
+			defer os.RemoveAll(staging)
+			if err := os.Chmod(staging, 0o755); err != nil {
+				return err
+			}
+			if err := s.cfg.SetContainerDataOwner(staging); err != nil {
+				return err
+			}
+			srv.InstalledBuild = ""
+			srv.LatestBuild = ""
+			srv.ContainerID = ""
+			if req.StartNow && s.runtime != nil {
+				return s.runtime.StartWithStagedDataLocked(work, srv, staging)
+			}
+			return files.ReplaceServerDataDir(staging, dataDir, func() error { return s.db.UpdateServer(srv) })
+		}
+		if games.IsSteamCMDGame(srv.Game) {
+			_ = os.MkdirAll(dataDir, 0o755)
+			_ = os.WriteFile(filepath.Join(dataDir, games.SteamForceUpdateSentinel), []byte("1"), 0o644)
+		}
+		srv.InstalledBuild = ""
+		srv.LatestBuild = ""
+		srv.ContainerID = ""
+		return s.db.UpdateServer(srv)
+	}
+	var reinstallErr error
+	if s.runtime != nil {
+		reinstallErr = s.runtime.WithServerLock(srv.ID, reinstall)
+	} else {
+		reinstallErr = reinstall()
+	}
+	if reinstallErr != nil {
+		writeError(w, http.StatusConflict, reinstallErr.Error())
+		return
+	}
+	s.invalidateDiskCache(srv.ID)
+	s.recordAudit(u, srv.ID, "server.reinstall", fmt.Sprintf("wipe=%t", req.WipeFiles))
+
+	if req.StartNow && !req.WipeFiles && s.runtime != nil {
+		srvCopy := *srv
+		go func() { _ = s.runtime.Start(context.Background(), &srvCopy) }()
+	}
+	writeJSON(w, http.StatusOK, s.toServerView(u, *srv))
+}
+
+func (s *Server) validatePort(port int, protocol, excludeID string) error {
+	if port < 1024 || port > 65535 {
+		return errors.New("port must be between 1024 and 65535")
+	}
+	if s.cfg.SFTPEnabled && port == s.cfg.SFTPPort() && (protocol == "tcp" || protocol == "both") {
+		return errors.New("port conflicts with SFTP server port")
+	}
+	inUse, err := s.db.IsPortInUse(port, protocol, excludeID)
+	if err != nil {
+		return fmt.Errorf("check whether port is in use: %w", err)
+	}
+	if inUse {
+		return errors.New("port is already in use by another server")
+	}
+	return nil
+}
+
+func (s *Server) allocateGeyserPort(javaPort int, extra []models.PortAllocation) (int, error) {
+	if len(extra) >= 20 {
+		return 0, errors.New("leave one extra port available for Geyser")
+	}
+	reserved := map[int]bool{javaPort: true}
+	for _, ep := range extra {
+		reserved[ep.Port] = true
+	}
+	if s.cfg.SFTPEnabled {
+		reserved[s.cfg.SFTPPort()] = true
+	}
+	for start := games.CrossplayDefaultPort; start <= 65535; {
+		port, err := s.db.NextAvailablePort(start, "both")
+		if err != nil {
+			return 0, fmt.Errorf("allocate Bedrock port: %w", err)
+		}
+		if port > 65535 {
+			break
+		}
+		if !reserved[port] {
+			return port, nil
+		}
+		start = port + 1
+	}
+	return 0, errors.New("no available Bedrock port")
+}
+
+func (s *Server) validateExtraPorts(extra []models.PortAllocation, primaryPort int, primaryProto, excludeID string) ([]models.PortAllocation, error) {
+	if len(extra) > 20 {
+		return nil, errors.New("maximum 20 extra ports allowed per server")
+	}
+	out := make([]models.PortAllocation, 0, len(extra))
+	seen := map[int]string{primaryPort: primaryProto}
+	for _, ep := range extra {
+		proto := strings.ToLower(strings.TrimSpace(ep.Protocol))
+		if proto == "" {
+			proto = "tcp"
+		}
+		if proto != "tcp" && proto != "udp" && proto != "both" {
+			return nil, fmt.Errorf("invalid protocol %q for port %d", ep.Protocol, ep.Port)
+		}
+		if err := s.validatePort(ep.Port, proto, excludeID); err != nil {
+			return nil, fmt.Errorf("extra port %d: %w", ep.Port, err)
+		}
+		if prevProto, dup := seen[ep.Port]; dup && (prevProto == proto || prevProto == "both" || proto == "both") {
+			return nil, fmt.Errorf("extra port %d/%s conflicts with another port on this server", ep.Port, proto)
+		}
+		seen[ep.Port] = proto
+		out = append(out, models.PortAllocation{
+			Port:     ep.Port,
+			Protocol: proto,
+			Label:    strings.TrimSpace(ep.Label),
+		})
+	}
+	return out, nil
+}
+
+func (s *Server) syncServerPortToConfig(srv *models.Server) {
+	drv, err := s.games.Get(srv.Game)
+	if err != nil {
+		return
+	}
+	dataDir := s.cfg.ServerDataDir(srv.ID)
+	pStr := strconv.Itoa(srv.Port)
+	switch srv.Game {
+	case "minecraft-java":
+		_ = drv.WriteConfig(dataDir, map[string]string{"server-port": pStr, "query.port": pStr})
+	case "minecraft-bedrock":
+		_ = drv.WriteConfig(dataDir, map[string]string{"server-port": pStr})
+	case "terraria":
+		_ = drv.WriteConfig(dataDir, map[string]string{"port": pStr})
+	}
+}
+
+func (s *Server) handleGetConfig(w http.ResponseWriter, r *http.Request) {
+	_, srv, ok := s.loadServerWithPerm(w, r, auth.PermFilesRead)
+	if !ok {
+		return
+	}
+	drv, err := s.games.Get(srv.Game)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	vals, err := drv.ReadConfig(s.cfg.ServerDataDir(srv.ID))
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	schema := drv.Meta().ConfigSchema
+	if srv.GeyserPort != 0 {
+		visible := schema[:0]
+		for _, field := range schema {
+			if field.Key != "online-mode" && field.Key != "enforce-secure-profile" {
+				visible = append(visible, field)
+			}
+		}
+		schema = visible
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"schema": schema,
+		"values": vals,
+	})
+}
+
+func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
+	_, srv, ok := s.loadServerWithPerm(w, r, auth.PermFilesWrite)
+	if !ok {
+		return
+	}
+	drv, err := s.games.Get(srv.Game)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	var req struct {
+		Values map[string]string `json:"values"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON")
+		return
+	}
+	if srv.GeyserPort != 0 {
+		if req.Values == nil {
+			req.Values = make(map[string]string)
+		}
+		req.Values["online-mode"] = "true"
+		req.Values["enforce-secure-profile"] = "false"
+	}
+	if err := drv.WriteConfig(s.cfg.ServerDataDir(srv.ID), req.Values); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	vals, _ := drv.ReadConfig(s.cfg.ServerDataDir(srv.ID))
+	writeJSON(w, http.StatusOK, map[string]any{"values": vals})
+}
+
+// --- Sub-users ---
+
+func (s *Server) handleListSubusers(w http.ResponseWriter, r *http.Request) {
+	_, srv, ok := s.loadServerWithPerm(w, r, auth.PermSubusers)
+	if !ok {
+		return
+	}
+	list, err := s.db.ListServerSubusers(srv.ID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if list == nil {
+		list = []models.ServerPermission{}
+	}
+	writeJSON(w, http.StatusOK, list)
+}
+
+func (s *Server) handleAddSubuser(w http.ResponseWriter, r *http.Request) {
+	u, srv, ok := s.loadServerWithPerm(w, r, auth.PermSubusers)
+	if !ok {
+		return
+	}
+	var req struct {
+		Login       string   `json:"login"`
+		Permissions []string `json:"permissions"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON")
+		return
+	}
+	targetUser, err := s.db.GetUserByLogin(strings.TrimSpace(req.Login))
+	if err != nil || targetUser == nil || targetUser.ID == u.ID || targetUser.ID == srv.OwnerID {
+		writeError(w, http.StatusBadRequest, "cannot update that sub-user")
+		return
+	}
+	if _, err := s.db.GetServerPermissions(srv.ID, targetUser.ID); err == nil {
+		writeError(w, http.StatusBadRequest, "cannot update that sub-user")
+		return
+	}
+	perms := auth.SanitizePermissions(req.Permissions)
+	if err := permissionsWithinCaller(s.db, u, srv, perms); err != nil {
+		writeError(w, http.StatusForbidden, err.Error())
+		return
+	}
+	if err := s.db.SetServerPermissions(srv.ID, targetUser.ID, perms); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.recordAudit(u, srv.ID, "subuser.add", targetUser.ID)
+	writeJSON(w, http.StatusCreated, models.ServerPermission{
+		ServerID:    srv.ID,
+		UserID:      targetUser.ID,
+		Permissions: perms,
+	})
+}
+
+func permissionsWithinCaller(database *db.DB, caller *models.User, srv *models.Server, perms []string) error {
+	have, _ := auth.EffectivePermissions(database, caller, srv)
+	for _, p := range perms {
+		ok := false
+		for _, h := range have {
+			if h == p {
+				ok = true
+				break
+			}
+		}
+		if !ok {
+			return errors.New("cannot grant permissions you do not have")
+		}
+	}
+	return nil
+}
+
+func (s *Server) handleUpdateSubuser(w http.ResponseWriter, r *http.Request) {
+	u, srv, ok := s.loadServerWithPerm(w, r, auth.PermSubusers)
+	if !ok {
+		return
+	}
+	uid := r.PathValue("uid")
+	var req struct {
+		Permissions []string `json:"permissions"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON")
+		return
+	}
+	if uid == u.ID || uid == srv.OwnerID {
+		writeError(w, http.StatusBadRequest, "cannot update that sub-user")
+		return
+	}
+	perms := auth.SanitizePermissions(req.Permissions)
+	if err := permissionsWithinCaller(s.db, u, srv, perms); err != nil {
+		writeError(w, http.StatusForbidden, err.Error())
+		return
+	}
+	if err := s.db.UpdateExistingServerPermissions(srv.ID, uid, perms); err != nil {
+		writeError(w, http.StatusBadRequest, "cannot update that sub-user")
+		return
+	}
+	s.recordAudit(u, srv.ID, "subuser.update", uid)
+	writeJSON(w, http.StatusOK, map[string]any{"permissions": perms})
+}
+
+func (s *Server) handleDeleteSubuser(w http.ResponseWriter, r *http.Request) {
+	u, srv, ok := s.loadServerWithPerm(w, r, auth.PermSubusers)
+	if !ok {
+		return
+	}
+	uid := r.PathValue("uid")
+	if err := s.db.DeleteServerPermission(srv.ID, uid); err != nil {
+		if errors.Is(err, db.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "sub-user not found")
+		} else {
+			writeError(w, http.StatusInternalServerError, err.Error())
+		}
+		return
+	}
+	s.recordAudit(u, srv.ID, "subuser.delete", uid)
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}

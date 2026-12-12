@@ -1,0 +1,86 @@
+# Run Gaksch Outpost with Docker Desktop on Windows
+
+Install [Docker Desktop for Windows](https://docs.docker.com/desktop/setup/install/windows-install/) with the WSL 2 backend. Open Docker Desktop in Linux containers mode and wait for its engine to start. Outpost needs Docker Engine 26 or later. Check the active engine from PowerShell.
+
+```powershell
+docker --context desktop-linux version --format '{{.Server.Os}} {{.Server.Version}}'
+```
+
+## Install with PowerShell
+
+Download `install-windows.ps1` and `checksums.txt` from the same [Outpost release](https://github.com/matthewgaksch/outpost/releases). In your download folder, confirm the script's SHA-256 matches the entry in `checksums.txt`. Unblock the verified release script and run it.
+
+```powershell
+Get-FileHash -Algorithm SHA256 -LiteralPath .\install-windows.ps1
+Unblock-File -LiteralPath .\install-windows.ps1
+powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\install-windows.ps1
+```
+
+Open the **Gaksch Outpost** desktop shortcut or visit [http://127.0.0.1:18080](http://127.0.0.1:18080) and create your admin account. The panel and SFTP listen on Windows loopback. You can pass `-Port`, `-SftpPort`, or `-Image` on install. For a pinned image, use the full tag from that release, such as `ghcr.io/matthewgaksch/outpost:v1.2.3` if that tag exists.
+
+The installed script is in `%LOCALAPPDATA%\Gaksch\Outpost`. Open PowerShell and use these commands to manage the panel.
+
+```powershell
+Set-Location "$env:LOCALAPPDATA\Gaksch\Outpost"
+.\outpost.ps1 -Action Status
+.\outpost.ps1 -Action Start
+.\outpost.ps1 -Action Stop
+.\outpost.ps1 -Action Logs
+```
+
+Run the latest release script to update. It keeps the existing image selection and ports unless you pass new values. An install using `ghcr.io/matthewgaksch/outpost:latest` pulls that tag again. To update a pinned install, pass the new release image with `-Image`.
+
+## Remove Outpost
+
+Keep Docker Desktop running. For a Setup installation, use **Settings → Apps → Installed apps → Gaksch Outpost → Uninstall**. For a PowerShell installation, run `.\outpost.ps1 -Action Uninstall` from the installed directory.
+
+Uninstall stops and removes the panel container and removes its launcher and shortcuts. It keeps the data volume, Compose file, and saved settings. On reinstall, Setup regenerates its Compose file from the saved ports and image selection. Use the manual Compose method for custom container settings. Game containers keep their existing state. Stop them in the panel first if you also want to shut them down.
+
+## Install manually with Docker Compose
+
+Use this method from a dedicated folder for a new installation. If you already installed with the Windows installer or PowerShell, use the Compose file in `%LOCALAPPDATA%\Gaksch\Outpost`.
+
+Save this as `compose.yaml`.
+
+```yaml
+name: gaksch-outpost-windows
+services:
+  outpost:
+    image: ghcr.io/matthewgaksch/outpost:latest
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:18080:8080"
+      - "127.0.0.1:12022:12022"
+    environment:
+      OUTPOST_DOCKER_HOST: unix:///var/run/docker.sock
+      OUTPOST_DATA_VOLUME: gaksch-outpost-windows-data
+      OUTPOST_HOST_DATA_DIR: /data
+      OUTPOST_SFTP_HOST: 127.0.0.1
+      OUTPOST_SFTP_LISTEN: ":12022"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - data:/data
+volumes:
+  data:
+    name: gaksch-outpost-windows-data
+    external: true
+```
+
+In PowerShell, run these commands from that folder.
+
+```powershell
+docker --context desktop-linux volume create gaksch-outpost-windows-data
+docker --context desktop-linux compose pull
+docker --context desktop-linux compose up -d
+docker --context desktop-linux compose ps
+Invoke-RestMethod http://127.0.0.1:18080/api/system/health
+```
+
+Look for `status: ok` and `docker_connected: true`. Open [http://127.0.0.1:18080](http://127.0.0.1:18080). To update, pull the desired release image and run `compose up -d` again. To troubleshoot, use `docker --context desktop-linux compose logs --tail 100 outpost`.
+
+## Game access and data
+
+- By default, the Outpost panel is accessible on the Windows PC. For players on your LAN, use the PC's LAN address and allow the game's configured port and protocol in Windows Firewall. Minecraft Java normally uses TCP 25565. Bedrock normally uses UDP 19132.
+- Docker Desktop must be running. You can enable **Start Docker Desktop when you sign in** in Docker Desktop settings. Outpost starts when Docker starts unless you stopped the panel.
+- The Compose example uses an external data volume, which survives `docker compose down` and `docker compose down --volumes`. Store a copy of important backups outside Docker Desktop before removing or resetting Docker Desktop itself.
+- The panel uses Docker's control socket to manage game containers. Treat access to the panel and its Docker host as administrative access. Game containers mount their own server directory inside the data volume.

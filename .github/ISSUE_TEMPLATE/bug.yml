@@ -1,0 +1,24 @@
+name: Bug report
+description: Report a reproducible problem with Outpost
+body:
+  - type: markdown
+    attributes:
+      value: Use SECURITY.md for private reports. Remove hostnames, player names, addresses, keys and tokens. Do not attach configuration files or databases.
+  - type: input
+    id: environment
+    attributes:
+      label: Outpost version, platform and installation method
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce with sample data
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: Expected and actual result
+    validations:
+      required: true
