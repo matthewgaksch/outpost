@@ -1,7 +1,7 @@
 #Requires -Version 5.1
 [CmdletBinding()]
 param(
-    [ValidateSet('Install', 'Uninstall', 'Start', 'Stop', 'Status', 'Logs', 'Open', 'SetupInfo', 'CheckDocker')]
+    [ValidateSet('Install', 'Uninstall', 'Start', 'Stop', 'Status', 'Logs', 'Open', 'SignIn', 'SetupInfo', 'CheckDocker')]
     [string]$Action = 'Install',
     [ValidateRange(1024, 65535)]
     [int]$Port = 8080,
@@ -12,7 +12,9 @@ param(
     [switch]$Setup,
     [switch]$PromptPorts,
     [ValidateSet(0, 1)][int]$DesktopShortcut = 1,
-    [ValidateSet(0, 1)][int]$MenuShortcut = 1
+    [ValidateSet(0, 1)][int]$MenuShortcut = 1,
+    [ValidateSet(0, 1)][int]$StartAtLogin = 0,
+    [ValidateSet(0, 1)][int]$RestartOnFailure = 1
 )
 
 $ErrorActionPreference = 'Stop'
@@ -202,6 +204,24 @@ function Resolve-OutpostPorts([int]$Panel, [int]$Sftp, [int[]]$Owned, [bool]$Exi
     return $Panel, $Sftp
 }
 
+function Get-OutpostRestartPolicy([bool]$Enabled, [bool]$AtLogin) {
+    if (-not $Enabled) { return 'no' }
+    if ($AtLogin) { return 'unless-stopped' }
+    # Do not start a manually managed panel just because Docker starts.
+    return 'on-failure'
+}
+
+function Start-OutpostDesktop {
+    try { return Get-DockerDesktop -Installing } catch {
+        $cli = Get-Command docker.exe -CommandType Application -ErrorAction SilentlyContinue
+        if (-not $cli) { throw }
+        # Start Desktop for this session only. Do not change its global preferences.
+        & $cli.Source desktop start --timeout 120 | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'Start Docker Desktop manually and retry.' }
+        return Get-DockerDesktop -Installing
+    }
+}
+
 function Update-OutpostShortcuts([switch]$Remove, [int]$PreviousPort, [int]$NewPort) {
     $desktop = [Environment]::GetFolderPath('DesktopDirectory')
     $programs = [Environment]::GetFolderPath('Programs')
@@ -223,18 +243,30 @@ function Update-OutpostShortcuts([switch]$Remove, [int]$PreviousPort, [int]$NewP
     }
     if (-not ($Setup -or $Remove)) { return }
     $shell = New-Object -ComObject WScript.Shell
-    foreach ($choice in @(@{Path=$desktop; Enabled=$DesktopShortcut}, @{Path=$programs; Enabled=$MenuShortcut})) {
+    $startup = [Environment]::GetFolderPath('Startup')
+    $choices = @(
+        @{Path=$desktop; Enabled=$DesktopShortcut}
+        @{Path=$programs; Enabled=$MenuShortcut}
+        @{Path=$startup; Enabled=$StartAtLogin; Login=$true}
+    )
+    foreach ($choice in $choices) {
         if (-not $choice.Path -or -not (Test-Path -LiteralPath $choice.Path)) { continue }
         $link = Join-Path $choice.Path "$appName.lnk"
         $item = Get-Item -LiteralPath $link -Force -ErrorAction SilentlyContinue
         if ($item -and ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint))) { continue }
         $shortcut = $shell.CreateShortcut($link)
-        $owned = $item -and $shortcut.TargetPath -in $targets -and $shortcut.Arguments -cin @($shortcutCommand, $legacy)
+        $arguments = $shortcutCommand
+        $allowed = @($shortcutCommand, $legacy)
+        if ($choice.Login) {
+            $arguments = $shortcutCommand -replace '-Action Open$', '-Action SignIn'
+            $allowed = @($arguments)
+        }
+        $owned = $item -and $shortcut.TargetPath -in $targets -and $shortcut.Arguments -cin $allowed
         if ($Remove -or -not $choice.Enabled) {
             if ($owned) { Remove-Item -LiteralPath $link }
         } elseif (-not $item -or $owned) {
             $shortcut.TargetPath = $targets[0]
-            $shortcut.Arguments = $shortcutCommand
+            $shortcut.Arguments = $arguments
             $shortcut.IconLocation = "$programRoot\outpost.ico,0"
             $shortcut.Description = 'Open Gaksch Outpost'
             $shortcut.Save()
@@ -298,6 +330,9 @@ try {
     try { $locked = $lock.WaitOne(0) } catch [Threading.AbandonedMutexException] { $locked = $true }
     if (-not $locked) { throw 'Another Outpost setup or management operation is running.' }
 
+    if ($Action -eq 'SignIn' -and ($registration.StartAtLogin -ne 1 -or $PSCommandPath -ne $launcher)) {
+        return
+    }
     if ($Action -eq 'Uninstall') {
         $savedPort = $Port
         try {
@@ -322,13 +357,19 @@ try {
             throw 'Outpost requires a valid image.'
         }
         $url = "http://127.0.0.1:$Port"
-        if ($Action -eq 'Open') {
-            Start-Process $url
-            return
+        if ($Action -eq 'Install' -and $registration) {
+            if (-not $PSBoundParameters.ContainsKey('StartAtLogin')) { $StartAtLogin = [int]$registration.StartAtLogin }
+            if (-not $PSBoundParameters.ContainsKey('RestartOnFailure') -and $null -ne $registration.RestartOnFailure) {
+                $RestartOnFailure = [int]$registration.RestartOnFailure
+            }
         }
     }
 
-    $docker = Get-DockerDesktop -Installing:($Action -in 'Install','Start')
+    if ($Action -in 'SignIn','Open') {
+        $docker = Start-OutpostDesktop
+    } else {
+        $docker = Get-DockerDesktop -Installing:($Action -in 'Install','Start')
+    }
 
     if ($Action -eq 'Uninstall') {
         Remove-OutpostContainer
@@ -340,6 +381,15 @@ try {
 
     $previousContainer = @(Get-OutpostContainer -RequireExclusive)
     if ($previousContainer.Count -gt 1) { throw 'Multiple panel containers found for this Outpost install.' }
+    if ($Action -in 'SignIn','Open') {
+        if ($previousContainer.Count -ne 1) { throw 'Outpost container is missing. Run Setup to repair it.' }
+        if ((Invoke-Docker container inspect --format '{{.State.Running}}' $previousContainer[0]) -ne 'true') {
+            Invoke-Docker container start $previousContainer[0] | Out-Null
+        }
+        Wait-Outpost $url
+        if ($Action -eq 'Open' -or $registration.OpenAtLogin -eq 1) { Start-Process $url }
+        return
+    }
     switch ($Action) {
         'Install' {
             if ($previousContainer -and (-not (Test-Path -LiteralPath $compose) -or
@@ -383,11 +433,12 @@ try {
             New-Item -ItemType Directory -Path $root -Force | Out-Null
             $previousCompose = if (Test-Path -LiteralPath $compose) { ,([IO.File]::ReadAllBytes($compose)) }
             $previousSettings = if (Test-Path -LiteralPath $settingsFile) { ,([IO.File]::ReadAllBytes($settingsFile)) }
+            $policy = if ($Setup -or $registration) { Get-OutpostRestartPolicy $RestartOnFailure $StartAtLogin } else { 'unless-stopped' }
             $composeContent = @"
 services:
   outpost:
     image: "$Image"
-    restart: unless-stopped
+    restart: "$policy"
     stop_grace_period: 30s
     ports:
       - "127.0.0.1:${Port}:8080"

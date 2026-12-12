@@ -8,7 +8,7 @@ if ($errors) { throw ($errors -join [Environment]::NewLine) }
 foreach ($node in $ast.EndBlock.Statements) {
     if ($node -is [Management.Automation.Language.FunctionDefinitionAst] -and
         $node.Name -in 'Get-OutpostInstallPorts','Test-OutpostPort','Find-OutpostPort','Resolve-OutpostPorts',
-            'Get-DockerDesktop','Assert-OrdinaryPath','Assert-ProgramDirectory') {
+            'Get-OutpostRestartPolicy','Get-DockerDesktop','Assert-OrdinaryPath','Assert-ProgramDirectory') {
         . ([scriptblock]::Create($node.Extent.Text))
     }
 }
@@ -84,3 +84,10 @@ Write-Host 'Windows port tests passed'
     if ((Get-DockerDesktop -Installing).Source -ne 'MockDocker') { throw 'Ready Docker rejected' }
 }
 Write-Host 'Docker checks passed'
+
+foreach ($atLogin in @($true, $false)) {
+    if ((Get-OutpostRestartPolicy $false $atLogin) -ne 'no') { throw 'Crash recovery should be off' }
+}
+if ((Get-OutpostRestartPolicy $true $true) -ne 'unless-stopped') { throw 'Automatic restart policy changed' }
+if ((Get-OutpostRestartPolicy $true $false) -ne 'on-failure') { throw 'Manual mode must not start with Docker' }
+Write-Host 'Windows startup policy tests passed'

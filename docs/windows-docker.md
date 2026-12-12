@@ -8,11 +8,10 @@ docker --context desktop-linux version --format '{{.Server.Os}} {{.Server.Versio
 
 ## Install with Windows Setup
 
-Run the per-user installer and select a new or empty folder for the launcher,
+Run the per-user installer. The welcome page checks Docker Desktop, its Linux engine and Compose. Choose **Check again** if the engine is still starting. Then select a new or empty folder for the launcher,
 icon, license and uninstaller. The default is `%LOCALAPPDATA%\Programs\Gaksch Outpost`.
 Choose desktop and Start menu shortcuts independently and review the local ports.
-Setup checks Docker Desktop, its Linux engine and Compose before **Install**.
-If the engine is still starting, wait for it and choose **Retry**. Installing
+Installing
 Docker Desktop itself may require reopening Setup to pick up the new PATH.
 
 Review the settings and optionally select **Open Outpost when Setup finishes**.
@@ -24,6 +23,26 @@ backups stay in Docker's `gaksch-outpost-windows-data` volume.
 
 To run only the Docker readiness check with the standalone script, use
 `.\install-windows.ps1 -Action CheckDocker`.
+
+## Startup and recovery
+
+Setup installs for the current Windows account. It does not add a system
+service or run before sign-in. Reopen Setup to change these settings.
+
+- **Start Outpost when I sign in** is on by default. A per-user Startup
+  shortcut starts Docker Desktop if needed, then starts the existing panel.
+  Starting Docker can also start other containers with restart policies.
+- **Open the dashboard in my browser at sign-in** is off by default. When
+  selected, it waits for the panel to report ready. The final installer
+  checkbox opens the dashboard once after an interactive installation.
+- **Restart Outpost after an unexpected failure** is on by default. With
+  sign-in startup, Docker uses `unless-stopped`. With manual startup it uses
+  `on-failure`. Disabling recovery sets the Docker restart policy to `no`.
+
+Manual mode starts the panel when you open the launcher. Setup leaves Docker
+Desktop's own startup preferences and individual game server settings alone.
+Uninstall removes the Outpost Startup shortcut. Silent updates preserve these
+preferences without opening the browser.
 
 ## Choosing ports
 
