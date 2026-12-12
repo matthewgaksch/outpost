@@ -6,7 +6,7 @@ RUN pnpm install --frozen-lockfile
 COPY web/ ./
 RUN pnpm run build
 
-FROM golang:1.26.12-alpine AS go-builder
+FROM golang:1.27.4-alpine AS go-builder
 ARG VERSION=1.0.0
 ARG COMMIT=
 ARG BUILD_AT=
