@@ -121,6 +121,8 @@ Set-Location "$env:LOCALAPPDATA\Gaksch\Outpost"
 
 Run the latest release script to update. It keeps the existing image selection and ports unless you pass new values. An install using `ghcr.io/matthewgaksch/outpost:latest` pulls that tag again. To update a pinned install, pass the new release image with `-Image`.
 
+Setup detects an existing installation from the Windows registry and reuses its folder, ports and preferences. If the installed version is newer than the Setup you run, Setup warns before downgrading and stops unless you confirm. Silent Setup never downgrades.
+
 ## Remove Outpost
 
 Keep Docker Desktop running. For a Setup installation, use **Settings → Apps → Installed apps → Gaksch Outpost → Uninstall**. For a PowerShell installation, run `.\outpost.ps1 -Action Uninstall` from the installed directory.

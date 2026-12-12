@@ -4,6 +4,7 @@ RequestExecutionLevel user
 !include "MUI2.nsh"
 !include "LogicLib.nsh"
 !include "nsDialogs.nsh"
+!include "WordFunc.nsh"
 !define MUI_ICON "${__FILEDIR__}\setup.ico"
 !define MUI_UNICON "${__FILEDIR__}\outpost.ico"
 
@@ -46,6 +47,16 @@ Var OpenField
 Var RestartField
 Var DockerStatus
 Var DockerOK
+Var InstalledVersion
+Var DowngradeResult
+Var InstallerCore
+Var InstalledCore
+Var InstallerPre
+Var InstalledPre
+Var InstallerAlpha
+Var InstalledAlpha
+Var InstallerNum
+Var InstalledNum
 BrandingText "Gaksch Outpost"
 AutoCloseWindow true
 
@@ -86,6 +97,75 @@ Function .onInit
   StrCpy $PortArgs ""
   ClearErrors
   ReadRegStr $Upgrade HKCU "${UNINSTALL_KEY}" "UninstallString"
+  ${If} $Upgrade != ""
+    ReadRegStr $InstalledVersion HKCU "${UNINSTALL_KEY}" "DisplayVersion"
+    ${If} $InstalledVersion != ""
+      ${WordFind} "${OUTPOST_VERSION}" "-" "+1" $InstallerCore
+      ${If} $InstallerCore == "${OUTPOST_VERSION}"
+        StrCpy $InstallerPre ""
+      ${Else}
+        ${WordFind} "${OUTPOST_VERSION}" "-" "+2" $InstallerPre
+      ${EndIf}
+      ${WordFind} "$InstalledVersion" "-" "+1" $InstalledCore
+      ${If} $InstalledCore == "$InstalledVersion"
+        StrCpy $InstalledPre ""
+      ${Else}
+        ${WordFind} "$InstalledVersion" "-" "+2" $InstalledPre
+      ${EndIf}
+      ${VersionCompare} "$InstallerCore" "$InstalledCore" $DowngradeResult
+      ${If} $DowngradeResult == "0"
+        ${If} $InstallerPre != ""
+        ${AndIf} $InstalledPre == ""
+          StrCpy $DowngradeResult "2"
+        ${ElseIf} $InstallerPre == ""
+        ${AndIf} $InstalledPre != ""
+          StrCpy $DowngradeResult "1"
+        ${ElseIf} $InstallerPre != ""
+        ${AndIf} $InstalledPre != ""
+        ${AndIf} $InstallerPre != $InstalledPre
+          ${WordFind} "$InstallerPre" "." "+1" $InstallerAlpha
+          ${WordFind} "$InstalledPre" "." "+1" $InstalledAlpha
+          ${If} $InstallerAlpha != $InstalledAlpha
+            ${If} $InstallerPre S< $InstalledPre
+              StrCpy $DowngradeResult "2"
+            ${Else}
+              StrCpy $DowngradeResult "1"
+            ${EndIf}
+          ${Else}
+            ClearErrors
+            ${WordFind} "$InstallerPre" "." "+2" $InstallerNum
+            ${If} ${Errors}
+              StrCpy $InstallerNum ""
+            ${EndIf}
+            ClearErrors
+            ${WordFind} "$InstalledPre" "." "+2" $InstalledNum
+            ${If} ${Errors}
+              StrCpy $InstalledNum ""
+            ${EndIf}
+            ClearErrors
+            ${If} $InstallerNum == ""
+              StrCpy $DowngradeResult "2"
+            ${ElseIf} $InstalledNum == ""
+              StrCpy $DowngradeResult "1"
+            ${ElseIf} $InstallerNum < $InstalledNum
+              StrCpy $DowngradeResult "2"
+            ${ElseIf} $InstallerNum > $InstalledNum
+              StrCpy $DowngradeResult "1"
+            ${ElseIf} $InstallerPre S< $InstalledPre
+              StrCpy $DowngradeResult "2"
+            ${Else}
+              StrCpy $DowngradeResult "1"
+            ${EndIf}
+          ${EndIf}
+        ${EndIf}
+      ${EndIf}
+      ${If} $DowngradeResult == "2"
+        MessageBox MB_YESNO|MB_ICONEXCLAMATION "${APP_NAME} $InstalledVersion is already installed. This Setup is version ${OUTPOST_VERSION}, which is older.$\r$\n$\r$\nDowngrading may stop the panel from working. Your worlds and saved data will not be deleted, and Setup restores the current panel if an update fails to start.$\r$\n$\r$\nDowngrade anyway?" /SD IDNO IDYES downgrade_confirmed
+        Abort
+        downgrade_confirmed:
+      ${EndIf}
+    ${EndIf}
+  ${EndIf}
   ${If} $Upgrade != ""
     ReadRegStr $INSTDIR HKCU "${UNINSTALL_KEY}" "InstallLocation"
     ${If} $INSTDIR == ""

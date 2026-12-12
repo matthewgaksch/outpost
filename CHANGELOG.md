@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Windows Setup warns when the installed Gaksch Outpost version is newer than
+  Setup and never downgrades during a silent install.
+
 - Change Windows startup, recovery, tray visibility and automatic update
   checks from tray Preferences or the Gaksch Outpost Settings shortcut in Start.
 
