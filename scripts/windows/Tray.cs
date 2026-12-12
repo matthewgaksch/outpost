@@ -41,7 +41,8 @@ internal sealed class Tray : ApplicationContext
     static void Main(string[] args)
     {
         int port;
-        if (args.Length != 2 || !int.TryParse(args[0], out port) || port < 1024 || port > 65535) return;
+        if ((args.Length != 2 && !(args.Length == 3 && args[2] == "manual")) ||
+            !int.TryParse(args[0], out port) || port < 1024 || port > 65535) return;
         string path = Application.ExecutablePath.ToUpperInvariant();
         string id;
         using (var sha = SHA256.Create())
@@ -52,7 +53,7 @@ internal sealed class Tray : ApplicationContext
             ServicePointManager.SecurityProtocol = (SecurityProtocolType)0; // Use Windows TLS defaults.
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
-            using (var tray = new Tray(port, args[1], signal)) Application.Run(tray);
+            using (var tray = new Tray(port, args[1], signal, args.Length == 2)) Application.Run(tray);
         }
     }
 
@@ -64,7 +65,7 @@ internal sealed class Tray : ApplicationContext
         return item;
     }
 
-    internal Tray(int port, string version, EventWaitHandle signal)
+    internal Tray(int port, string version, EventWaitHandle signal, bool automatic)
     {
         url = "http://127.0.0.1:" + port;
         installed = version;
@@ -83,6 +84,10 @@ internal sealed class Tray : ApplicationContext
         restart = Item("Restart panel...", () => Run("Restart"));
         start.Enabled = stop.Enabled = restart.Enabled = false;
         menu.Items.Add(new ToolStripSeparator());
+        Item("Preferences...", async () => {
+            if (!await Controller("Preferences") && !closing)
+                MessageBox.Show("Could not open Outpost Settings. Run Setup to repair the launcher.", "Gaksch Outpost");
+        });
         updates = Item("Check for updates", () => CheckUpdates(true));
         download = Item("View releases", () => {
             try { Process.Start(Releases); }
@@ -100,7 +105,7 @@ internal sealed class Tray : ApplicationContext
         timer.Tick += (sender, e) => {
             if (shutdown.WaitOne(0)) { ExitThread(); return; }
             if (DateTime.UtcNow >= nextPoll) Refresh();
-            if (DateTime.UtcNow >= nextUpdate) CheckUpdates(false);
+            if (automatic && DateTime.UtcNow >= nextUpdate) CheckUpdates(false);
         };
         timer.Start();
     }
@@ -116,6 +121,7 @@ internal sealed class Tray : ApplicationContext
         return await Task.Run(() => {
             try {
                 using (var proc = Process.Start(info)) {
+                    if (action == "Preferences") return proc != null;
                     if (!proc.WaitForExit(action == "CheckDocker" ? 15000 : 210000)) {
                         if (action == "CheckDocker") proc.Kill();
                         return false;

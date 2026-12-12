@@ -235,7 +235,7 @@ Function OptionsPage
   ${NSD_CreateCheckbox} 10u 13u 90% 16u "Create a desktop shortcut"
   Pop $DesktopField
   ${NSD_SetState} $DesktopField $DesktopChoice
-  ${NSD_CreateCheckbox} 10u 31u 90% 16u "Add Outpost to the Start menu"
+  ${NSD_CreateCheckbox} 10u 31u 90% 16u "Add the dashboard to Start (Settings is always included)"
   Pop $MenuField
   ${NSD_SetState} $MenuField $MenuChoice
   ${NSD_CreateGroupBox} 0 62u 100% 72u "Local connections"
@@ -331,7 +331,7 @@ Function ReviewPage
   ${If} $MenuChoice == 1
     StrCpy $2 "Yes"
   ${EndIf}
-  ${NSD_CreateLabel} 0 46u 100% 50u "Desktop shortcut: $1$\r$\nStart menu shortcut: $2$\r$\nWeb panel: http://127.0.0.1:$WebPort$\r$\nSFTP: 127.0.0.1:$SftpPort"
+  ${NSD_CreateLabel} 0 46u 100% 50u "Desktop shortcut: $1$\r$\nStart menu: Settings     Dashboard: $2$\r$\nWeb panel: http://127.0.0.1:$WebPort$\r$\nSFTP: 127.0.0.1:$SftpPort"
   Pop $0
   StrCpy $3 "Manual"
   StrCpy $4 "Off"

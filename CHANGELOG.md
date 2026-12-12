@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Change Windows startup, recovery, tray visibility and automatic update
+  checks from tray Preferences or the Gaksch Outpost Settings shortcut in Start.
+
 - Windows Setup includes an optional system tray app with panel and Docker
   status, dashboard access, panel controls and public release notifications.
 

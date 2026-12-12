@@ -1,7 +1,7 @@
 #Requires -Version 5.1
 [CmdletBinding()]
 param(
-    [ValidateSet('Install', 'Uninstall', 'Start', 'Stop', 'Status', 'Logs', 'Open', 'SignIn', 'Tray', 'PanelStart', 'Restart', 'SetupInfo', 'CheckDocker')]
+    [ValidateSet('Install', 'Uninstall', 'Start', 'Stop', 'Status', 'Logs', 'Open', 'SignIn', 'Preferences', 'Tray', 'PanelStart', 'Restart', 'SetupInfo', 'CheckDocker')]
     [string]$Action = 'Install',
     [ValidateRange(1024, 65535)]
     [int]$Port = 8080,
@@ -21,7 +21,8 @@ $ErrorActionPreference = 'Stop'
 $localData = [Environment]::GetFolderPath('LocalApplicationData')
 $root = Join-Path $localData 'Gaksch\Outpost'
 $programRoot = Join-Path $localData 'Programs\Gaksch Outpost'
-$registration = Get-ItemProperty -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Gaksch Outpost' -ErrorAction SilentlyContinue
+$registrationPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Gaksch Outpost'
+$registration = Get-ItemProperty -LiteralPath $registrationPath -ErrorAction SilentlyContinue
 if ($registration.InstallLocation) { $programRoot = $registration.InstallLocation }
 $compose = Join-Path $root 'compose.yml'
 $settingsFile = Join-Path $root '.env'
@@ -210,7 +211,9 @@ function Start-OutpostTray {
     Assert-OrdinaryPath $exe
     $version = [string]$registration.DisplayVersion
     if ($version -notmatch '^[a-zA-Z0-9._+-]+$') { $version = '0.0.0' }
-    Start-Process -FilePath $exe -ArgumentList @("$Port", $version) -WorkingDirectory $programRoot
+    $arguments = @("$Port", $version)
+    if ($registration.AutoCheckUpdates -eq 0) { $arguments += 'manual' }
+    Start-Process -FilePath $exe -ArgumentList $arguments -WorkingDirectory $programRoot
 }
 
 function Close-OutpostTray {
@@ -253,13 +256,13 @@ function Start-OutpostDesktop {
     }
 }
 
-function Update-OutpostShortcuts([switch]$Remove, [int]$PreviousPort, [int]$NewPort) {
+function Update-OutpostShortcuts([switch]$Remove, [int]$PreviousPort, [int]$NewPort, [switch]$LoginOnly, [int]$LoginEnabled=$StartAtLogin) {
     $desktop = [Environment]::GetFolderPath('DesktopDirectory')
     $programs = [Environment]::GetFolderPath('Programs')
     $targets = @("$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe",
         "$env:SystemRoot\SysWOW64\WindowsPowerShell\v1.0\powershell.exe")
     $legacy = "-NoProfile -WindowStyle Hidden -ExecutionPolicy RemoteSigned -File ""$installScript"" -Action Open"
-    if ($desktop -and (Test-Path -LiteralPath $desktop)) {
+    if (!$LoginOnly -and $desktop -and (Test-Path -LiteralPath $desktop)) {
         $link = Join-Path $desktop "$appName.url"
         $item = Get-Item -LiteralPath $link -Force -ErrorAction SilentlyContinue
         $expected = "[InternetShortcut]" + [Environment]::NewLine + "URL=http://127.0.0.1:$PreviousPort"
@@ -272,37 +275,196 @@ function Update-OutpostShortcuts([switch]$Remove, [int]$PreviousPort, [int]$NewP
                 Set-Content -LiteralPath $link -Encoding ascii
         }
     }
-    if (-not ($Setup -or $Remove)) { return }
+    if (-not ($Setup -or $Remove -or $LoginOnly)) { return }
     $shell = New-Object -ComObject WScript.Shell
     $startup = [Environment]::GetFolderPath('Startup')
     $choices = @(
         @{Path=$desktop; Enabled=$DesktopShortcut}
         @{Path=$programs; Enabled=$MenuShortcut}
-        @{Path=$startup; Enabled=$StartAtLogin; Login=$true}
+        @{Path=$programs; Enabled=1; Settings=$true}
+        @{Path=$startup; Enabled=$LoginEnabled; Login=$true}
     )
     foreach ($choice in $choices) {
-        if (-not $choice.Path -or -not (Test-Path -LiteralPath $choice.Path)) { continue }
-        $link = Join-Path $choice.Path "$appName.lnk"
+        if ($LoginOnly -and !$choice.Login) { continue }
+        if (-not $choice.Path -or -not (Test-Path -LiteralPath $choice.Path)) {
+            if ($LoginOnly) { throw 'Windows Startup folder is unavailable.' }
+            continue
+        }
+        $fileName = if ($choice.Settings) { "$appName Settings.lnk" } else { "$appName.lnk" }
+        $link = Join-Path $choice.Path $fileName
         $item = Get-Item -LiteralPath $link -Force -ErrorAction SilentlyContinue
-        if ($item -and ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint))) { continue }
+        if ($item -and ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint))) {
+            if ($LoginOnly) { throw 'The Startup shortcut path is already in use.' }
+            continue
+        }
         $shortcut = $shell.CreateShortcut($link)
         $arguments = $shortcutCommand
         $allowed = @($shortcutCommand, $legacy)
-        if ($choice.Login) {
+        if ($choice.Settings) {
+            $arguments = $shortcutCommand -replace '-Action Open$', '-Action Preferences'
+            $allowed = @($arguments)
+        } elseif ($choice.Login) {
             $arguments = $shortcutCommand -replace '-Action Open$', '-Action SignIn'
             $allowed = @($arguments)
         }
         $owned = $item -and $shortcut.TargetPath -in $targets -and $shortcut.Arguments -cin $allowed
+        if ($LoginOnly -and $item -and !$owned -and $choice.Enabled) { throw 'A different Startup shortcut already uses this name.' }
         if ($Remove -or -not $choice.Enabled) {
             if ($owned) { Remove-Item -LiteralPath $link }
         } elseif (-not $item -or $owned) {
             $shortcut.TargetPath = $targets[0]
             $shortcut.Arguments = $arguments
             $shortcut.IconLocation = "$programRoot\outpost.ico,0"
-            $shortcut.Description = 'Open Gaksch Outpost'
+            $shortcut.Description = if ($choice.Settings) { "Change $appName preferences" } else { "Open $appName" }
             $shortcut.Save()
         }
     }
+}
+
+function Save-OutpostPreferences($values) {
+    $guard = [Threading.Mutex]::new($false, "Global\$project")
+    $held = $false
+    try {
+        try { $held = $guard.WaitOne(0) } catch [Threading.AbandonedMutexException] { $held = $true }
+        if (!$held) { throw 'Outpost is busy. Wait for the current operation to finish and try again.' }
+        $current = Get-ItemProperty -LiteralPath $registrationPath
+        if ($current.InstallLocation -ne $programRoot -or $current.DisplayVersion -ne $registration.DisplayVersion) {
+            throw 'Setup changed the installation. Reopen Settings.'
+        }
+        foreach ($name in $values.Keys) {
+            if ($current.$name -ne $registration.$name) { throw 'Preferences changed. Reopen Settings.' }
+        }
+        $oldPolicy = Get-OutpostRestartPolicy $current.RestartOnFailure $current.StartAtLogin
+        $policy = Get-OutpostRestartPolicy $values.RestartOnFailure $values.StartAtLogin
+        $loginChanged = $values.StartAtLogin -ne $current.StartAtLogin
+        $trayChanged = $values.ShowTray -ne $current.ShowTray -or
+            $values.AutoCheckUpdates -ne [int]($current.AutoCheckUpdates -ne 0)
+        if ($policy -ne $oldPolicy) {
+            $docker = Get-DockerDesktop
+            $panel = @(Get-OutpostContainer -RequireExclusive)
+            if ($panel.Count -ne 1) { throw 'The Outpost panel is missing. Run Setup to repair it.' }
+            Assert-OrdinaryPath $compose
+            $original = [IO.File]::ReadAllBytes($compose)
+            $text = [IO.File]::ReadAllText($compose)
+            $pattern = '(?m)^    restart: "(no|unless-stopped|on-failure)"(?=\r?$)'
+            if ([regex]::Matches($text, $pattern).Count -ne 1) {
+                throw 'Cannot safely change the restart policy in the current Compose file.'
+            }
+            $updated = $text -replace $pattern, ('    restart: "' + $policy + '"')
+        }
+        $changed = $false
+        try {
+            if ($policy -ne $oldPolicy) {
+                Invoke-Docker container update "--restart=$policy" $panel[0] | Out-Null
+                $changed = $true
+                [IO.File]::WriteAllText($compose, $updated)
+            }
+            if ($loginChanged) { Update-OutpostShortcuts -LoginOnly -LoginEnabled $values.StartAtLogin }
+            foreach ($name in $values.Keys) {
+                Set-ItemProperty -LiteralPath $registrationPath -Name $name -Type DWord -Value $values[$name]
+            }
+            $registration = Get-ItemProperty -LiteralPath $registrationPath
+            if ($trayChanged) { Close-OutpostTray }
+            if ($values.ShowTray) { Start-OutpostTray }
+        } catch {
+            $reason = $_
+            try {
+                if ($changed) {
+                    [IO.File]::WriteAllBytes($compose, $original)
+                    Invoke-Docker container update "--restart=$oldPolicy" $panel[0] | Out-Null
+                }
+                foreach ($name in $values.Keys) {
+                    if ($null -eq $current.$name) {
+                        Remove-ItemProperty $registrationPath $name -ErrorAction SilentlyContinue
+                    } else {
+                        Set-ItemProperty $registrationPath $name $current.$name -Type DWord
+                    }
+                }
+                if ($loginChanged) { Update-OutpostShortcuts -LoginOnly -LoginEnabled $current.StartAtLogin }
+                $registration = $current
+                if ($trayChanged) { Start-OutpostTray }
+            } catch { throw "Could not restore all settings. Run Setup to repair Outpost. $reason" }
+            throw $reason
+        }
+    } finally {
+        if ($held) { $guard.ReleaseMutex() }
+        $guard.Dispose()
+    }
+}
+
+function Show-OutpostPreferences {
+    Add-Type -AssemblyName System.Windows.Forms
+    [Windows.Forms.Application]::EnableVisualStyles()
+    $form = [Windows.Forms.Form]::new()
+    try {
+        $form.Text = "$appName Settings"
+        $form.Icon = [Drawing.Icon]::new("$programRoot\outpost.ico")
+        $form.StartPosition = 'CenterScreen'
+        $form.FormBorderStyle = 'FixedDialog'
+        $form.MaximizeBox = $false
+        $form.Font = [Drawing.Font]::new('Segoe UI', 10)
+        $form.ClientSize = [Drawing.Size]::new(480, 396)
+        $form.BackColor = [Drawing.SystemColors]::Window
+        function Add-Text($text,$y,$heading) {
+            $label = [Windows.Forms.Label]::new()
+            $label.Text = $text
+            $label.SetBounds(21,$y,440,42)
+            if ($heading) {
+                $label.Font = [Drawing.Font]::new('Segoe UI', 11, [Drawing.FontStyle]::Bold)
+                $label.Height = 24
+            } else { $label.ForeColor = [Drawing.SystemColors]::GrayText }
+            $form.Controls.Add($label)
+        }
+        $boxes = @{}
+        function Add-Option($name,$text,$y,$checked,$x=24) {
+            $box = [Windows.Forms.CheckBox]::new()
+            $box.SetBounds($x,$y,450-$x,26)
+            $box.Text = $text
+            $box.Checked = $checked
+            $boxes[$name] = $box
+            $form.Controls.Add($box)
+        }
+        Add-Text 'System tray' 16 $true
+        Add-Option ShowTray 'Show the Outpost icon in the system tray' 46 ($registration.ShowTray -eq 1)
+        Add-Option AutoCheckUpdates 'Check for updates automatically' 76 ($registration.AutoCheckUpdates -ne 0)
+        Add-Text 'While the tray is running, Outpost checks GitHub daily for public releases. Updates are never installed automatically.' 108 $false
+        Add-Text 'Startup and recovery' 163 $true
+        Add-Option StartAtLogin 'Start Outpost when I sign in' 193 ($registration.StartAtLogin -eq 1)
+        Add-Option OpenAtLogin 'Open the dashboard in my browser at sign-in' 223 ($registration.OpenAtLogin -eq 1) 46
+        Add-Option RestartOnFailure 'Restart the panel after an unexpected failure' 253 ($registration.RestartOnFailure -eq 1)
+        Add-Text 'Sign-in may start Docker Desktop and other containers. Recovery applies only to the Outpost panel.' 285 $false
+        $boxes.OpenAtLogin.Enabled = $boxes.StartAtLogin.Checked
+        $boxes.StartAtLogin.add_CheckedChanged({
+            $boxes.OpenAtLogin.Enabled = $boxes.StartAtLogin.Checked
+            if (!$boxes.StartAtLogin.Checked) { $boxes.OpenAtLogin.Checked = $false }
+        })
+        $save = [Windows.Forms.Button]::new()
+        $save.Text = 'Save'
+        $save.SetBounds(260,342,94,34)
+        $save.UseVisualStyleBackColor = $true
+        $cancel = [Windows.Forms.Button]::new()
+        $cancel.Text = 'Cancel'
+        $cancel.add_Click({ $form.Close() })
+        $cancel.SetBounds(362,342,94,34)
+        $cancel.UseVisualStyleBackColor = $true
+        $form.Controls.AddRange(@($save,$cancel))
+        $form.AcceptButton = $save
+        $form.CancelButton = $cancel
+        $save.add_Click({
+            $values = @{}
+            foreach ($name in $boxes.Keys) { $values[$name] = [int]$boxes[$name].Checked }
+            $form.UseWaitCursor = $true
+            try {
+                Save-OutpostPreferences $values
+                $form.Close()
+            } catch {
+                [void][Windows.Forms.MessageBox]::Show($form, $_.Exception.Message, 'Could not save preferences', 'OK', 'Warning')
+            } finally { $form.UseWaitCursor = $false }
+        })
+        $form.AutoScaleDimensions = [Drawing.SizeF]::new(96,96)
+        $form.AutoScaleMode = 'Dpi'
+        [Windows.Forms.Application]::Run($form)
+    } finally { $form.Dispose() }
 }
 
 function Assert-ProgramDirectory {
@@ -353,6 +515,20 @@ if ($Setup) {
     $programRoot = Assert-ProgramDirectory
     $launcher = Join-Path $programRoot 'outpost.ps1'
     $shortcutCommand = "-NoProfile -WindowStyle Hidden -ExecutionPolicy RemoteSigned -File ""$launcher"" -Action Open"
+}
+
+if ($Action -eq 'Preferences') {
+    try {
+        if (!$registration.InstallLocation -or $PSCommandPath -ne $launcher) { throw 'Open Settings from your installed Outpost shortcut.' }
+        $saved = Get-OutpostSettings
+        $Port, $SftpPort = Get-OutpostInstallPorts $saved @{} $true
+        Show-OutpostPreferences
+    } catch {
+        Add-Type -AssemblyName System.Windows.Forms
+        [void][Windows.Forms.MessageBox]::Show($_.Exception.Message, "$appName Settings", 'OK', 'Warning')
+        exit 1
+    }
+    return
 }
 
 $lock = [Threading.Mutex]::new($false, "Global\$project")

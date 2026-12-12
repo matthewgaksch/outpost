@@ -27,7 +27,15 @@ To run only the Docker readiness check with the standalone script, use
 ## Startup and recovery
 
 Setup installs for the current Windows account. It does not add a system
-service or run before sign-in. Reopen Setup to change these settings.
+service or run before sign-in. Open **Gaksch Outpost Settings** from
+Start or choose **Preferences** from the tray menu. Setup always adds the
+Settings shortcut, even if you skip the dashboard shortcut. **Save** applies
+your preferences immediately. **Cancel** discards your edits.
+
+Keep Docker Desktop running when changing the panel restart policy. Outpost
+updates the existing container and its Compose configuration without
+restarting the panel. Tray and update settings also work while Docker is
+offline.
 
 - **Start Outpost when I sign in** is on by default. A per-user Startup
   shortcut starts Docker Desktop if needed, then starts the existing panel.
@@ -49,7 +57,9 @@ preferences without opening the browser.
 **Show the Outpost icon in the system tray** is on by default in Windows Setup.
 Look under the hidden icons arrow near the clock. The icon appears after
 interactive Setup and when you open the launcher. It also appears at sign-in
-if you enabled sign-in startup. Run Setup again to change this preference.
+if you enabled sign-in startup. To restore a disabled icon, open
+**Gaksch Outpost Settings** from Start, select **Show the Outpost icon in
+the system tray**, and choose **Save**.
 
 Double-click the icon to open the dashboard. Right-click to check the local
 address, panel health and Docker connection. **Start panel** can start Docker
@@ -57,8 +67,10 @@ Desktop if needed. **Stop panel** and **Restart panel** ask for confirmation
 and only target the Outpost panel container. **Exit tray only** leaves the
 panel and game servers running. Open the launcher to bring the icon back.
 
-While running, the tray checks GitHub for the latest public stable release
-shortly after launch and once a day. **Check for updates** checks immediately.
+By default, the tray checks GitHub for the latest public stable release
+shortly after launch and once a day. Turn off **Check for updates
+automatically** in Preferences to stop scheduled checks. **Check for updates**
+still checks immediately.
 The request uses no GitHub credentials, so private releases are invisible.
 Notifications never install software. Use **View releases** to get a newer
 installer. Silent upgrades close the tray until the next launch or sign-in.

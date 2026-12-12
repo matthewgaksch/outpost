@@ -36,3 +36,53 @@ try {
     if (!$first.WaitForExit(5000) -or $first.ExitCode) { throw 'Tray failed to shut down' }
 } finally { if (!$first.HasExited) { $first.Kill() } }
 'Windows tray tests passed.'
+
+# Exercise preference changes without accessing the user's registry, shortcuts or Docker.
+& {
+    foreach ($node in $ast.EndBlock.Statements) {
+        if ($node -is [Management.Automation.Language.FunctionDefinitionAst] -and
+            $node.Name -in 'Save-OutpostPreferences','Get-OutpostRestartPolicy','Assert-OrdinaryPath') {
+            . ([scriptblock]::Create($node.Extent.Text))
+        }
+    }
+    $project = [Guid]::NewGuid().ToString()
+    $registrationPath = 'mock'
+    $registration = @{ InstallLocation=$programRoot; DisplayVersion='1.0.0'; ShowTray=1
+        StartAtLogin=1; OpenAtLogin=0; RestartOnFailure=1; AutoCheckUpdates=1 }
+    $stored = $registration.Clone()
+    $calls = [Collections.Generic.List[string]]::new()
+    function Get-ItemProperty { $stored.Clone() }
+    function Set-ItemProperty($LiteralPath,$Name,$Value,$Type) { $stored[$Name] = $Value }
+    function Close-OutpostTray { $calls.Add('close') }
+    function Start-OutpostTray { $calls.Add('start') }
+    function Update-OutpostShortcuts { $calls.Add('shortcut') }
+    function Get-DockerDesktop { $calls.Add('docker') }
+    function Get-OutpostContainer { 'fixture' }
+    function Invoke-Docker { $calls.Add(($args -join ' ')) }
+    $compose = [IO.Path]::GetTempFileName()
+    try {
+        $initial = '    restart: "unless-stopped"'
+        [IO.File]::WriteAllText($compose, $initial)
+        $values = @{ShowTray=0; StartAtLogin=1; OpenAtLogin=0; RestartOnFailure=1; AutoCheckUpdates=0}
+        Save-OutpostPreferences $values
+        if (($calls -join ',') -ne 'close' -or $stored.AutoCheckUpdates -ne 0) { throw 'Tray-only save failed' }
+        $registration = $stored.Clone()
+        $values.ShowTray = 1
+        $values.StartAtLogin = 0
+        Save-OutpostPreferences $values
+        if (!$calls.Contains('container update --restart=on-failure fixture') -or
+            !$calls.Contains('shortcut') -or !$calls.Contains('start') -or
+            [IO.File]::ReadAllText($compose) -ne '    restart: "on-failure"') { throw 'Startup save failed' }
+        $registration = $stored.Clone()
+        $values.StartAtLogin = 1
+        function Start-OutpostTray { throw 'Simulated failure' }
+        try {
+            Save-OutpostPreferences $values
+            throw 'Expected a failed save'
+        } catch { if ($_.Exception.Message -ne 'Simulated failure') { throw } }
+        if ($stored.StartAtLogin -ne 0 -or [IO.File]::ReadAllText($compose) -ne '    restart: "on-failure"') {
+            throw 'Preference rollback failed'
+        }
+    } finally { [IO.File]::Delete($compose) }
+}
+'Windows preference tests passed.'
