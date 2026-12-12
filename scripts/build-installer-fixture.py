@@ -31,7 +31,7 @@ function Invoke-Docker {}
 function Get-DockerDesktop([switch]$Installing) { return @{} }
 """ + text[text.index("function Invoke-OutpostCompose"):]
     text = text[:text.index("function Wait-Outpost")] + "function Wait-Outpost($url) {}\n" + text[text.index("function Get-OutpostSettings"):]
-    text = text[:text.index("            & $docker.Source --context desktop-linux image inspect")] + text[text.index("            Invoke-Docker volume create"):]
+    text = text[:text.index("            if ($Image -eq 'outpost-cloudflare:3cbd51a')")] + text[text.index("            Invoke-Docker volume create"):]
     ps.write_text(text)
     for version in ("1.0.0", "1.1.0"):
         subprocess.run([os.environ.get("MAKENSIS", "makensis"), "-V2", "-DOUTPOST_VERSION=" + version,

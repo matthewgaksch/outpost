@@ -82,6 +82,33 @@ if ($Action -eq 'CheckDocker') {
     return
 }
 
+# A public Setup release pins both archives. Never pull private registry tags
+# or accept a different image from a mutable server-side manifest.
+function Import-OutpostPreview {
+    $arch = Invoke-Docker version --format '{{.Server.Arch}}'
+    switch ($arch) {
+        'amd64' { $expected = '1eb521bb5a7f5ba323ed2e873d0a43e564d37030deec35b4d4d9c39286e10344' }
+        'arm64' { $expected = 'ac965853da374157ca9b57ab6a7276da19a4d5101368a4d1cab566670c6d1624' }
+        default { throw 'Outpost requires an AMD64 or ARM64 Linux Docker engine.' }
+    }
+    $tag = "outpost-cloudflare:3cbd51a-$arch"
+    $uri = "https://outpost.gaksch.net/downloads/outpost-3cbd51a-$arch.tar.gz"
+    $archive = [IO.Path]::GetTempFileName()
+    $ProgressPreference = 'SilentlyContinue'
+    try {
+        Invoke-WebRequest -UseBasicParsing -Uri $uri -OutFile $archive -MaximumRedirection 0 -TimeoutSec 600
+        if ((Get-FileHash -Algorithm SHA256 -LiteralPath $archive).Hash -ne $expected) {
+            throw 'Outpost image checksum mismatch. Download a fresh copy of Setup.'
+        }
+        Invoke-Docker image load --input $archive | Out-Null
+        $platform = Invoke-Docker image inspect --format '{{.Os}}/{{.Architecture}}' $tag
+        if ($platform -ne "linux/$arch") { throw 'Unexpected Outpost image platform.' }
+        return $tag
+    } finally {
+        [IO.File]::Delete($archive)
+    }
+}
+
 function Invoke-OutpostCompose {
     Invoke-Docker compose --project-name $project --project-directory $root --env-file $settingsFile --file $compose @args
 }
@@ -638,9 +665,13 @@ try {
                 [IO.File]::Open($probe, 'CreateNew', 'Write', 'None').Dispose()
                 [IO.File]::Delete($probe)
             }
-            & $docker.Source --context desktop-linux image inspect $Image *> $null
-            if ($LASTEXITCODE -ne 0 -or $Image -eq 'ghcr.io/matthewgaksch/outpost:latest') {
-                Invoke-Docker pull $Image
+            if ($Image -eq 'outpost-cloudflare:3cbd51a') {
+                $Image = Import-OutpostPreview
+            } else {
+                & $docker.Source --context desktop-linux image inspect $Image *> $null
+                if ($LASTEXITCODE -ne 0 -or $Image -eq 'ghcr.io/matthewgaksch/outpost:latest') {
+                    Invoke-Docker pull $Image
+                }
             }
             Invoke-Docker volume create --name $volume | Out-Null
 

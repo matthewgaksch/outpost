@@ -68,6 +68,7 @@ ShowUninstDetails show
 VIProductVersion "${OUTPOST_WINDOWS_VERSION}"
 VIAddVersionKey /LANG=1033 "ProductName" "${APP_NAME}"
 VIAddVersionKey /LANG=1033 "FileDescription" "${APP_NAME} Setup"
+VIAddVersionKey /LANG=1033 "ProductVersion" "${OUTPOST_VERSION}"
 VIAddVersionKey /LANG=1033 "FileVersion" "${OUTPOST_VERSION}"
 VIAddVersionKey /LANG=1033 "LegalCopyright" "Copyright 2026 ${COPYRIGHT_HOLDER}"
 

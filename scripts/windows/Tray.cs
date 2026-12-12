@@ -19,8 +19,8 @@ using System.Windows.Forms;
 
 internal sealed class Tray : ApplicationContext
 {
-    const string Releases = "https://github.com/matthewgaksch/outpost/releases";
-    const string Latest = "https://api.github.com/repos/matthewgaksch/outpost/releases/latest";
+    const string Releases = "https://outpost.gaksch.net/docs/installation/#windows";
+    const string Latest = "https://outpost.gaksch.net/downloads/windows.json";
     readonly string url;
     readonly string installed;
     readonly EventWaitHandle shutdown;
@@ -193,13 +193,13 @@ internal sealed class Tray : ApplicationContext
                 client.DefaultRequestHeaders.UserAgent.ParseAdd("Gaksch-Outpost-Tray");
                 using (var response = await client.GetAsync(Latest)) {
                     if (response.StatusCode == HttpStatusCode.NotFound) {
-                        message = "No public release is available. The repository may be private.";
+                        message = "No public Windows release is available.";
                     } else {
                         response.EnsureSuccessStatusCode();
                         var release = new JavaScriptSerializer().Deserialize<Release>(await response.Content.ReadAsStringAsync());
                         var tag = release.tag_name;
                         Version parsed;
-                        if (!Version.TryParse(tag.TrimStart('v'), out parsed)) throw new FormatException();
+                        if (!Version.TryParse(tag.TrimStart('v').Split('-')[0], out parsed)) throw new FormatException();
                         if (Newer(installed, tag)) {
                             message = "Outpost " + tag + " is available. Select View releases to download Setup.";
                             if (!closing) {
@@ -213,7 +213,7 @@ internal sealed class Tray : ApplicationContext
                     }
                 }
             }
-        } catch (Exception) { message = "Could not check GitHub for updates. Try again later."; }
+        } catch (Exception) { message = "Could not check Outpost for updates. Try again later."; }
         if (closing) return;
         nextUpdate = DateTime.UtcNow.AddDays(1);
         checking = false;
