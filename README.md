@@ -36,7 +36,7 @@ code from Valheim's testing instructions in **Public Test access code**.
 ### Windows (Docker Desktop)
 
 1. Install [Docker Desktop for Windows](https://docs.docker.com/desktop/setup/install/windows-install/) with the WSL 2 backend. Open Docker Desktop in Linux containers mode and wait for its engine to start.
-2. Download `outpost-windows-setup.exe` from [Outpost Releases](https://github.com/matthewgaksch/outpost/releases) and run it. Check Docker Desktop on the welcome page, then choose the application folder, shortcuts, ports and [startup preferences](docs/windows-docker.md#startup-and-recovery). Click **Install** to apply the settings.
+2. Run the privately supplied Windows Setup build. Windows downloads are not included in the public Docker preview. Check Docker Desktop on the welcome page, then choose the application folder, shortcuts, ports and [startup preferences](docs/windows-docker.md#startup-and-recovery). Click **Install** to apply the settings.
 3. Use your selected shortcut or visit [http://127.0.0.1:8080](http://127.0.0.1:8080) and create your admin account.
 
 New installations use TCP 8080 for the panel and 2022 for SFTP. If either is unavailable, Setup asks before using alternative ports. The shortcuts follow your selection. Updates keep existing ports.
@@ -53,37 +53,24 @@ For unattended or manual installs, see the [Windows Docker guide](docs/windows-d
 curl -fsSL https://outpost.gaksch.net/install.sh | sh
 ```
 
-Or run directly with a single `docker run` command (no installer needed):
-
-```bash
-docker run -d \
-  --name gaksch-outpost \
-  --restart unless-stopped \
-  -p 127.0.0.1:8080:8080 \
-  -p 127.0.0.1:2022:2022 \
-  -e OUTPOST_HOST_DATA_DIR=$(pwd)/outpost-data \
-  -v /var/run/docker.sock:/var/run/docker.sock \
-  -v $(pwd)/outpost-data:/data \
-  ghcr.io/matthewgaksch/outpost:latest
-```
-
-Or install as a native Linux systemd binary:
-
-```bash
-curl -fsSL https://outpost.gaksch.net/install.sh | sh -s -- --binary
-```
-
-After installation, manage Outpost with `outpost-ctl {status|logs|restart|version|update|rollback|uninstall}`.
+The website distributes Docker previews for Linux and macOS on AMD64 and ARM64.
+Install Docker with Compose v2, curl and OpenSSL. The public URL serves the deployed
+version. Local candidates are built separately and are not published by CI.
 
 ### Updating & Rollback
 
-Outpost checks GitHub Releases automatically for admins in **Settings -> Outpost Updates** (and triggers one-click updates on native systemd installs). On any host, you can safely update with automatic SQLite snapshot, SHA-256 verification (native installs), health checks, and automatic rollback:
+For the signed preview, run the reviewed installer once to replace a legacy
+controller. The old controller stays on the original preview until then.
+Subsequent updates use the signed channel and preserve existing ports.
 
 ```bash
-outpost-ctl update                 # update Docker or native binary to latest release
-outpost-ctl update --version 1.1.0 # pin a specific release tag
-outpost-ctl rollback               # revert to the previous image or binary
+outpost-ctl update
+outpost-ctl rollback              # prior panel, keep the current database
+outpost-ctl rollback --restore-db # prior panel and matching pre-update database
 ```
+
+Restoring the database reverts panel changes made since that snapshot. Read the
+[recovery guide](docs/release-recovery.md) before using this option.
 
 ### Local Docker Compose
 

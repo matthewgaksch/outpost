@@ -1,14 +1,19 @@
 package backups
 
 import (
+	"bytes"
 	"context"
-	"github.com/matthewgaksch/outpost/internal/models"
+	"crypto/sha256"
+	"encoding/hex"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/matthewgaksch/outpost/internal/models"
 )
 
 func TestDamagedBackupDoesNotStopGame(t *testing.T) {
@@ -97,8 +102,22 @@ func TestDisposableS3Restore(t *testing.T) {
 	if err = m.Delete(ctx, srv.ID, b.ID); err != nil {
 		t.Fatal(err)
 	}
-	if err = c.putMultipart(ctx, "multipart", strings.NewReader("world"), 5, ""); err != nil {
+	payload := make([]byte, s3PartSize+1)
+	payload[0] = 1
+	payload[len(payload)-1] = 2
+	sum := sha256.Sum256(payload)
+	if err = c.putMultipart(ctx, "multipart", bytes.NewReader(payload), int64(len(payload)), hex.EncodeToString(sum[:])); err != nil {
 		t.Fatal(err)
+	}
+	body, _, err := c.GetObject(ctx, "multipart")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := sha256.New()
+	_, err = io.Copy(h, body)
+	body.Close()
+	if err != nil || !bytes.Equal(h.Sum(nil), sum[:]) {
+		t.Fatalf("multipart content mismatch: %v", err)
 	}
 	if err = c.DeleteObject(ctx, "multipart"); err != nil {
 		t.Fatal(err)

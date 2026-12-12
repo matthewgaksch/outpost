@@ -1,0 +1,76 @@
+# Release and recovery guide for 1.0.0-rc.1
+
+The signed preview is for the website Docker installer on Linux and macOS.
+Only the preview channel has a candidate. Stable and development feeds are
+reserved. Windows Setup, native systemd and manually built containers have
+separate update paths. A channel check does not start an update.
+
+## Before upgrading
+
+1. Complete administrator setup on a private endpoint. Restrict the panel,
+   Docker socket and SFTP to trusted users. Keep game ports separate.
+2. Verify that your S3 endpoint supports public HTTPS and that you can restore
+   a backup. A private or HTTP endpoint will fail validation. Keep local copies
+   until the remote destination is proven.
+3. Schedule a quiet period. Stop backup jobs, avoid panel edits and allow space
+   for a compressed image, a database copy and the expanded world on restore.
+   Export an independent backup before proceeding. Do not upgrade during a
+   migration or an active restore.
+4. For a legacy website install, review and run the new installer once after
+   it is released. It preserves Compose settings and installs the new controller.
+   The old unsigned feed remains frozen. New installs trust the installer
+   obtained over HTTPS. Updates verify the signed manifest with the installed
+   public key, then verify the archive digest before loading the image.
+
+## Failed upgrades
+
+The controller stops the panel service to take a consistent SQLite snapshot.
+It leaves game services alone. A failed snapshot attempts to resume the old
+panel. A failed replacement or health check attempts to restore the recorded
+image ID and the database with its matching write-ahead log. Check the exit
+status and logs even after automatic recovery.
+
+Run `outpost-ctl status` and `outpost-ctl logs` before retrying. For a compatible
+schema, `outpost-ctl rollback` reverts just the image. If the old image requires
+the prior schema, use `outpost-ctl rollback --restore-db` only after saving
+current work. This can undo user, permission, schedule and server metadata
+changes. Reconcile those changes before reopening access. World files stay in
+place. Verify administrator login, game settings and remote backup access.
+
+Snapshots live under `data/.pre-update.*`. Keep the directory referenced by
+`.previous-image` and the previous Docker image. Archive old snapshots securely
+and review disk usage manually. Never mix a database and WAL from different
+snapshots. If a checksum fails, preserve both copies and investigate before
+starting the panel. After an interruption, confirm no updater is running and
+inspect the recorded state before removing an empty `.outpost-update.lock`.
+
+## Full host recovery
+
+1. Stop games cleanly, then stop the panel. Save the entire installation
+   directory with hidden files, permissions, keys, worlds, backups, Compose
+   file and environment. Keep any externally supplied secrets separately.
+   Encrypt the copy and keep it off the host. A world archive alone cannot
+   restore accounts, schedules or credentials.
+2. Restore the copy to an empty private directory on a replacement host.
+   Use the same absolute path or correct the host data path before starting.
+   Load the verified matching image. Keep the original stopped. Isolate the
+   replacement from players and scheduled external services during validation.
+3. Start only the restored panel. If initial setup appears unexpectedly, stop
+   and check the mounts. Verify login, SFTP host key, world contents, backup
+   access and permissions. Check auto-start settings before allowing game
+   traffic. Retain the original copy until validation is complete.
+
+## Building locally
+
+With a reviewed checkout and a freshly built UI, set `OUTPOST_SIGNING_KEY` to
+the path of the private preview key outside Git. Run
+`sh scripts/package-preview.sh bin/candidate` with a new destination. The script
+builds both images, includes notices, checks their versions and signs the
+manifest. Keep the private key separate from all artifacts. Back it up securely
+before distribution. The key is pinned in the panel and website helper.
+
+Run `python3 scripts/test-disaster-recovery.py BUILD_ID` with both local images
+and Docker emulation if required. This exercises a new data directory on each
+architecture without mounting the Docker socket. Run the disposable S3 test
+only against a dedicated loopback fixture with the test bucket and credentials.
+Neither Git tags nor CI publish this candidate.

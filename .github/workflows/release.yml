@@ -53,7 +53,11 @@ jobs:
         run: node scripts/test-browser.mjs
 
       - name: Check Shell Scripts
-        run: sh -n scripts/install.sh && sh -n scripts/uninstall.sh
+        run: |
+          for script in scripts/*.sh; do
+            sh -n "$script"
+            shellcheck -S warning "$script"
+          done
 
   windows-ports:
     runs-on: windows-latest

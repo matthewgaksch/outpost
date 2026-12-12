@@ -6,6 +6,8 @@ import (
 	"encoding/hex"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/matthewgaksch/outpost/internal/config"
@@ -100,5 +102,37 @@ func TestCheckSelfUpdate(t *testing.T) {
 	}
 	if !info3.NoReleasesYet || info3.UpdateAvailable {
 		t.Fatalf("expected no_releases_yet=true and update_available=false, got %+v", info3)
+	}
+}
+
+func TestPreviewManifestRejectsInvalidSignature(t *testing.T) {
+	if _, err := checkManifest([]byte("outpost preview 1.0.0-rc.1 1\n"), nil, "preview"); err == nil {
+		t.Fatal("unsigned manifest accepted")
+	}
+}
+
+func TestPreviewPackage(t *testing.T) {
+	dir := os.Getenv("OUTPOST_TEST_PACKAGE")
+	if dir == "" {
+		t.Skip("requires a signed candidate")
+	}
+	data, err := os.ReadFile(filepath.Join(dir, "preview.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	signature, err := os.ReadFile(filepath.Join(dir, "preview.txt.sig"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	version, err := checkManifest(data, signature, "preview")
+	if err != nil || version != config.DisplayVersion() {
+		t.Fatalf("version=%s err=%v", version, err)
+	}
+	if _, err = checkManifest(data, signature, "stable"); err == nil {
+		t.Fatal("preview accepted on stable")
+	}
+	data[0] ^= 1
+	if _, err = checkManifest(data, signature, "preview"); err == nil {
+		t.Fatal("altered package accepted")
 	}
 }

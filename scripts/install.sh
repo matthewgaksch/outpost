@@ -19,7 +19,6 @@ IMAGE_SET="${OUTPOST_IMAGE:+1}"
 IMAGE="${OUTPOST_IMAGE:-ghcr.io/matthewgaksch/outpost:latest}"
 TRUSTED_PROXIES="${OUTPOST_TRUSTED_PROXIES:-}"
 MODE="docker"
-NON_INTERACTIVE=0
 REPO="matthewgaksch/outpost"
 
 usage() {
@@ -48,7 +47,7 @@ while [ "$#" -gt 0 ]; do
     --image) IMAGE="$2"; IMAGE_SET=1; shift 2 ;;
     --trusted-proxies) TRUSTED_PROXIES="$2"; shift 2 ;;
     --binary) MODE="binary"; shift 1 ;;
-    --non-interactive) NON_INTERACTIVE=1; shift 1 ;;
+    --non-interactive) shift 1 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown option: $1" >&2; usage; exit 1 ;;
   esac
@@ -129,6 +128,8 @@ log "Gaksch Outpost Installer (${OS}/${ARCH}, mode=${MODE})"
 
 # Ensure Docker exists (needed for both modes because game servers run in containers)
 if [ "$DISTRIBUTION" = cloudflare ]; then
+  need_cmd openssl || err "Install OpenSSL for release verification."
+  [ -z "$IMAGE_SET" ] || err "Custom images are unsupported on the signed channel."
   need_cmd curl || err "Install curl first."
   [ "$MODE" = docker ] || err "This preview supports Docker installation only."
   need_cmd docker || err "Install Docker with Compose v2 and start the engine first."
@@ -208,17 +209,39 @@ if [ "$MODE" = docker ] && [ -f "$INSTALL_DIR/docker-compose.yml" ] &&
     ! grep -Fqx '    container_name: gaksch-outpost' "$INSTALL_DIR/docker-compose.yml"; then
   err "The destination contains a different Compose project."
 fi
+if [ "$FRESH" = 1 ] && [ "$MODE" = docker ] && [ -e "$INSTALL_DIR/.env" ]; then
+  err "Refusing to replace an unrelated .env file."
+fi
+REUSE=0
+CHANNEL=""
+if [ "$DISTRIBUTION" = cloudflare ]; then
+  CHANNEL=preview
+  if [ "$FRESH" = 0 ]; then
+    [ -f "$INSTALL_DIR/docker-compose.yml" ] && grep -q '^OUTPOST_IMAGE=outpost-cloudflare:' "$INSTALL_DIR/.env" || err "Cannot switch installation type."
+    REUSE=1
+    saved=$(sed -n 's/^OUTPOST_CHANNEL=//p' "$INSTALL_DIR/.env")
+    CHANNEL="${saved:-preview}"
+    case "$CHANNEL" in preview|stable|development) ;; *) err "Unrecognized channel" ;; esac
+  fi
+fi
+case "$PUBLIC_HOST$TRUSTED_PROXIES" in *[!a-zA-Z0-9_.,:/@*-]*) err "Invalid host or proxy list" ;; esac
+SEQUENCE=""
 LOCAL_IMAGE=0
-if [ "$DISTRIBUTION" = cloudflare ] && [ -z "$IMAGE_SET" ]; then
+if [ "$DISTRIBUTION" = cloudflare ] && [ "$REUSE" = 0 ]; then
   IMAGE="$(download_outpost_image "$DOCKER")" || err "Could not verify or load the Docker image."
+  SEQUENCE="${IMAGE##* }"
+  IMAGE="${IMAGE% *}"
   LOCAL_IMAGE=1
 fi
 run_root mkdir -p "$INSTALL_DIR/data"
 INSTALL_DIR="$(cd "$INSTALL_DIR" && pwd -P)"
+case "$INSTALL_DIR" in *[!a-zA-Z0-9_./-]*) err "Choose a regular installation path" ;; esac
 [ "$INSTALL_DIR" != / ] || err "The root directory is not an installation location"
 HOST_DATA_DIR="$(cd "$INSTALL_DIR/data" && pwd -P)"
 
-if [ "$MODE" = "docker" ]; then
+if [ "$REUSE" = 1 ]; then
+  log "Keeping the existing Compose configuration and updating through outpost-ctl."
+elif [ "$MODE" = "docker" ]; then
   BIND_PREFIX=""
   if [ "$DISTRIBUTION" = cloudflare ]; then
     if [ "$FRESH" -eq 1 ] || grep -q '^OUTPOST_BIND_PREFIX=127.0.0.1:$' "$INSTALL_DIR/.env" 2>/dev/null; then
@@ -232,6 +255,8 @@ OUTPOST_BIND_PREFIX=${BIND_PREFIX}
 OUTPOST_PORT=${PORT}
 OUTPOST_SFTP_PORT=${SFTP_PORT}
 OUTPOST_IMAGE=${IMAGE}
+OUTPOST_CHANNEL=${CHANNEL}
+OUTPOST_SEQUENCE=${SEQUENCE}
 OUTPOST_HOST_DATA_DIR=${HOST_DATA_DIR}
 OUTPOST_PUBLIC_HOST=${PUBLIC_HOST}
 OUTPOST_TRUSTED_PROXIES=${TRUSTED_PROXIES}
@@ -263,6 +288,7 @@ services:
       - OUTPOST_SFTP_ENABLED=true
       - OUTPOST_SFTP_LISTEN=:2022
       - OUTPOST_INSTALL_MODE=docker
+      - OUTPOST_CHANNEL=${OUTPOST_CHANNEL:-}
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - ${OUTPOST_HOST_DATA_DIR}:/data
@@ -501,6 +527,7 @@ INSTALL_DIR="${INSTALL_DIR}"
 REPO="${REPO}"
 PORT="${PORT}"
 DISTRIBUTION="${DISTRIBUTION}"
+CHANNEL="${CHANNEL}"
 EOF
 cat >> "$CTL_TMP" <<'CTL_EOF'
 # OUTPOST_DISTRIBUTION_HELPER
@@ -561,9 +588,9 @@ wait_health() {
   fi
   i=0
   while [ "$i" -lt 30 ]; do
-    if command -v curl >/dev/null 2>&1 && curl -fsS "http://127.0.0.1:${check_port}/api/system/health" >/dev/null 2>&1; then
+    if command -v curl >/dev/null 2>&1 && curl -fsS --max-time 3 "http://127.0.0.1:${check_port}/api/system/health" >/dev/null 2>&1; then
       return 0
-    elif command -v wget >/dev/null 2>&1 && wget -qO- "http://127.0.0.1:${check_port}/api/system/health" >/dev/null 2>&1; then
+    elif command -v wget >/dev/null 2>&1 && wget -T 3 -t 1 -qO- "http://127.0.0.1:${check_port}/api/system/health" >/dev/null 2>&1; then
       return 0
     fi
     i=$((i + 1))
@@ -575,35 +602,12 @@ wait_health() {
 backup_db() {
   db="$INSTALL_DIR/data/outpost.db"
   if [ -f "$db" ]; then
-    ts="$(date -u +%Y%m%d-%H%M%S)"
-    bak="$INSTALL_DIR/data/outpost.db.pre-update.${ts}"
-    if command -v sqlite3 >/dev/null 2>&1; then
-      sqlite3 "$db" ".backup '$bak'" || err "database snapshot failed"
-    else
-      stopped=0
-      if [ -f "$INSTALL_DIR/docker-compose.yml" ]; then
-        DOCKER_CMD="$(detect_docker)"
-        (cd "$INSTALL_DIR" && $DOCKER_CMD compose stop) || true
-        stopped=1
-      elif command -v systemctl >/dev/null 2>&1; then
-        run_root systemctl stop outpost || true
-        stopped=1
-      fi
-      run_root cp -a "$db" "$bak" || err "database snapshot failed"
-      [ -f "${db}-wal" ] && run_root cp -a "${db}-wal" "${bak}-wal"
-      [ -f "${db}-shm" ] && run_root cp -a "${db}-shm" "${bak}-shm"
-      if [ "$stopped" -eq 1 ] && [ ! -f "$INSTALL_DIR/docker-compose.yml" ]; then
-        run_root systemctl start outpost || true
-      fi
-    fi
+    command -v sqlite3 >/dev/null || err "Install sqlite3 to back up a native installation."
+    bak="$db.pre-update.$(date -u +%Y%m%d-%H%M%S)"
+    run_root sqlite3 "$db" ".backup '$bak'" || err "Database snapshot failed"
+    run_root chmod 0600 "$bak"
+    [ "$(run_root sqlite3 "$bak" 'PRAGMA quick_check')" = ok ] || err "Database snapshot failed verification"
     log "Database snapshot saved to $bak"
-    i=0
-    for f in $(ls -1t "$INSTALL_DIR/data"/outpost.db.pre-update.* 2>/dev/null || true); do
-      i=$((i + 1))
-      if [ "$i" -gt 5 ]; then
-        run_root rm -f "$f"
-      fi
-    done
   fi
 }
 
@@ -616,25 +620,167 @@ set_env_var() {
     grep -v "^${key}=" "$env_file" > "$tmp_env" || true
   fi
   printf '%s=%s\n' "$key" "$val" >> "$tmp_env"
-  run_root cp "$tmp_env" "$env_file"
+  stage=$(run_root mktemp "$INSTALL_DIR/.env.XXXXXXXX")
+  run_root cp "$tmp_env" "$stage"
+  run_root chmod 0644 "$stage"
+  run_root mv -f "$stage" "$env_file"
   rm -f "$tmp_env"
+}
+
+# Serialize upgrades and keep each stopped database, WAL and image together.
+lock_panel() {
+  lock="$INSTALL_DIR/.outpost-update.lock"
+  run_root mkdir "$lock" || err "Another operation is in progress. Check $lock."
+  trap 'run_root rmdir "$lock"' EXIT
+  trap 'exit 1' INT TERM
+  DOCKER_CMD="$(detect_docker)"
+  cd "$INSTALL_DIR"
+  unset OUTPOST_IMAGE OUTPOST_PORT OUTPOST_SFTP_PORT OUTPOST_BIND_PREFIX OUTPOST_HOST_DATA_DIR OUTPOST_CHANNEL
+  command -v openssl >/dev/null || err "Install OpenSSL to verify database snapshots"
+  grep -Fqx "OUTPOST_HOST_DATA_DIR=$INSTALL_DIR/data" .env || err "Unrecognized data directory"
+  for path in data data/outpost.db data/outpost.db-wal data/outpost.db-shm .env .previous-image docker-compose.yml; do
+    [ ! -L "$path" ] || err "Unexpected symlink: $path"
+  done
+}
+
+digest() {
+  run_root openssl dgst -sha256 "$1" | awk '{print $NF}'
+}
+
+snapshot_db() {
+  run_root test -s data/outpost.db || return 1
+  snapshot=$(run_root mktemp -d "$INSTALL_DIR/data/.pre-update.XXXXXXXX") || return 1
+  for name in outpost.db outpost.db-wal; do
+    if run_root test -f "data/$name"; then
+      run_root cp -p "data/$name" "$snapshot/$name" || return 1
+      hash=$(digest "$snapshot/$name")
+      [ "${#hash}" -eq 64 ] && [ "$hash" = "$(digest "data/$name")" ] || return 1
+      printf '%s\n' "$hash" | run_root tee "$snapshot/$name.sha256" >/dev/null || return 1
+    fi
+  done
+  # A lost WAL must not be mistaken for a clean checkpoint.
+  if run_root test -f "$snapshot/outpost.db-wal"; then wal=present; else wal=absent; fi
+  printf '%s\n' "$wal" | run_root tee "$snapshot/complete" >/dev/null || return 1
+  log "Stopped database snapshot saved to $snapshot"
+}
+
+restore_db() {
+  # Keep the failed or newer database separately. Never overlay old WAL/SHM.
+  snapshot_db || err "Cannot preserve the current database. Panel remains stopped."
+  for name in outpost.db outpost.db-wal; do
+    if run_root test -f "$saved/$name.sha256"; then
+      hash=$(run_root cat "$saved/$name.sha256")
+      [ "${#hash}" -eq 64 ] && [ "$hash" = "$(digest "$saved/$name")" ] || err "Damaged database snapshot"
+      run_root cp -p "$saved/$name" "$snapshot/$name.restore"
+    fi
+  done
+  run_root test -s "$snapshot/outpost.db.restore" || err "Missing database snapshot"
+  run_root rm -f data/outpost.db-shm data/outpost.db-wal
+  run_root mv "$snapshot/outpost.db.restore" data/outpost.db
+  if run_root test -f "$snapshot/outpost.db-wal.restore"; then
+    run_root mv "$snapshot/outpost.db-wal.restore" data/outpost.db-wal
+  fi
+}
+
+rollback_docker() {
+  [ -f .previous-image ] || err "No previous Docker image recorded"
+  prev=$(sed -n 's/^PREV_IMAGE_REF=//p' .previous-image)
+  id=$(sed -n 's/^PREV_IMAGE_ID=//p' .previous-image)
+  dir=$(sed -n 's/^PREV_DB=//p' .previous-image)
+  [ -n "$prev" ] && [ -n "$id" ] || err "Incomplete rollback metadata"
+  [ "$($DOCKER_CMD image inspect -f '{{.Id}}' "$id")" = "$id" ] || err "Previous Docker image unavailable"
+  if [ "$1" = --restore-db ]; then
+    case "$dir" in .pre-update.????????) ;; *) err "Missing snapshot reference" ;; esac
+    case "$dir" in */*) err "Invalid snapshot reference" ;; esac
+    saved="$INSTALL_DIR/data/$dir"
+    [ ! -L "$saved" ] && run_root test -s "$saved/outpost.db" || err "Missing snapshot"
+    wal=$(run_root cat "$saved/complete") || err "Incomplete snapshot"
+    case "$wal" in
+      present) run_root test -s "$saved/outpost.db-wal.sha256" || err "Missing WAL checksum" ;;
+      absent) if run_root test -e "$saved/outpost.db-wal.sha256"; then err "Unexpected WAL"; fi ;;
+      *) err "Invalid WAL metadata" ;;
+    esac
+    for name in outpost.db outpost.db-wal; do
+      if [ "$name" = outpost.db-wal ] && [ "$wal" = absent ]; then continue; fi
+      hash=$(run_root cat "$saved/$name.sha256")
+      [ "${#hash}" -eq 64 ] && [ "$hash" = "$(digest "$saved/$name")" ] || err "Damaged database snapshot"
+    done
+    $DOCKER_CMD compose stop outpost
+    restore_db
+  fi
+  $DOCKER_CMD tag "$id" "$prev"
+  set_env_var OUTPOST_IMAGE "$prev"
+  $DOCKER_CMD compose up -d --pull never outpost
+  wait_health || err "Rolled-back panel is unhealthy. Snapshots retained in $INSTALL_DIR/data."
+  log "Previous panel is healthy."
+}
+
+update_docker() {
+  lock_panel
+  cur=$(sed -n 's/^OUTPOST_IMAGE=//p' .env)
+  [ -n "$cur" ] || err "Missing configured image"
+  cid=$($DOCKER_CMD compose ps -q outpost)
+  [ -n "$cid" ] || err "Start the installed panel before upgrading"
+  id=$($DOCKER_CMD inspect -f '{{.Image}}' "$cid")
+  [ -n "$id" ] || err "Missing current image"
+  next="$cur"
+  if [ "$DISTRIBUTION" = cloudflare ]; then
+    case "$cur" in outpost-cloudflare:*) ;; *) err "Refusing to change distribution" ;; esac
+    [ -z "$TARGET_VERSION" ] || [ "$TARGET_VERSION" = latest ] || err "Only the current channel build is available."
+    SEQUENCE=$(sed -n 's/^OUTPOST_SEQUENCE=//p' .env)
+    next=$(download_outpost_image "$DOCKER_CMD") || err "Download failed. Current panel retained."
+    sequence="${next##* }"
+    next="${next% *}"
+  else
+    case "$TARGET_VERSION" in
+      '') ;;
+      latest) next="ghcr.io/$REPO:latest" ;;
+      *[!a-zA-Z0-9.+_-]*) err "Invalid version" ;;
+      *) next="ghcr.io/$REPO:v${TARGET_VERSION#v}" ;;
+    esac
+    $DOCKER_CMD pull "$next"
+  fi
+  if [ "$DISTRIBUTION" = cloudflare ] && ! grep -q 'OUTPOST_CHANNEL=' docker-compose.yml; then
+    # Upgrade the old website template in place, preserving all other settings.
+    grep -Fqx '      - OUTPOST_INSTALL_MODE=docker' docker-compose.yml || err "Unknown Compose format"
+    stage=$(run_root mktemp "$INSTALL_DIR/.compose.XXXXXXXX")
+    awk '{print} /- OUTPOST_INSTALL_MODE=docker$/ {print "      - OUTPOST_CHANNEL=${OUTPOST_CHANNEL:-preview}"}' docker-compose.yml | run_root tee "$stage" >/dev/null
+    run_root chmod 0644 "$stage"
+    run_root mv "$stage" docker-compose.yml
+  fi
+  if [ "$($DOCKER_CMD image inspect -f '{{.Id}}' "$next")" = "$id" ]; then
+    log "Already up to date. Previous rollback retained."
+    return 0
+  fi
+  $DOCKER_CMD tag "$id" "gaksch-outpost:rollback"
+  # Restart the old container if staging fails before the replacement starts.
+  resume=no
+  trap 'if [ "$resume" = yes ]; then $DOCKER_CMD compose start outpost; fi; run_root rmdir "$lock"' EXIT
+  resume=yes
+  $DOCKER_CMD compose stop outpost
+  if ! snapshot_db; then
+    err "Snapshot failed. Current image retained."
+  fi
+  meta=$(run_root mktemp "$INSTALL_DIR/.previous-image.XXXXXXXX")
+  printf 'PREV_IMAGE_REF=%s\nPREV_IMAGE_ID=%s\nPREV_DB=%s\n' "$cur" "$id" "${snapshot##*/}" | run_root tee "$meta" >/dev/null
+  run_root chmod 0644 "$meta"
+  run_root mv -f "$meta" .previous-image
+  set_env_var OUTPOST_IMAGE "$next"
+  resume=no
+  if $DOCKER_CMD compose up -d --pull never outpost && wait_health; then
+    if [ "$DISTRIBUTION" = cloudflare ]; then set_env_var OUTPOST_SEQUENCE "$sequence"; fi
+    log "Update healthy. Use rollback --restore-db only to revert database changes too."
+  else
+    log "Upgrade failed. Restoring the previous image and matching database."
+    rollback_docker --restore-db
+    exit 1
+  fi
 }
 
 rollback_install() {
   if [ -f "$INSTALL_DIR/docker-compose.yml" ]; then
-    DOCKER_CMD="$(detect_docker)"
-    [ -f "$INSTALL_DIR/.previous-image" ] || err "No previous Docker image recorded for rollback."
-    PREV_REF="$(grep '^PREV_IMAGE_REF=' "$INSTALL_DIR/.previous-image" | head -n1 | cut -d= -f2- || true)"
-    [ -n "$PREV_REF" ] || err "Previous image metadata is incomplete."
-    log "Rolling back Docker container to $PREV_REF..."
-    $DOCKER_CMD tag gaksch-outpost:rollback "$PREV_REF" >/dev/null 2>&1 || true
-    set_env_var "OUTPOST_IMAGE" "$PREV_REF"
-    (cd "$INSTALL_DIR" && $DOCKER_CMD compose up -d)
-    if wait_health; then
-      log "Rollback succeeded and Outpost is healthy."
-    else
-      err "Rollback container started, but health check did not pass within 30s."
-    fi
+    lock_panel
+    rollback_docker "${1:-}"
   elif [ -f /usr/local/bin/outpost.prev ]; then
     log "Rolling back binary to /usr/local/bin/outpost.prev..."
     run_root cp -f /usr/local/bin/outpost.prev /usr/local/bin/outpost
@@ -665,60 +811,10 @@ update_install() {
     esac
   done
 
-  backup_db
-
   if [ -f "$INSTALL_DIR/docker-compose.yml" ]; then
-    DOCKER_CMD="$(detect_docker)"
-    CUR_IMAGE="ghcr.io/${REPO}:latest"
-    if [ -f "$INSTALL_DIR/.env" ]; then
-      ENV_IMG="$(grep '^OUTPOST_IMAGE=' "$INSTALL_DIR/.env" | head -n1 | cut -d= -f2- || true)"
-      [ -n "$ENV_IMG" ] && CUR_IMAGE="$ENV_IMG"
-    fi
-    CUR_ID="$($DOCKER_CMD inspect -f '{{.Image}}' gaksch-outpost 2>/dev/null || true)"
-    if [ -n "$CUR_ID" ]; then
-      $DOCKER_CMD tag "$CUR_ID" gaksch-outpost:rollback >/dev/null 2>&1 || true
-    fi
-    META_TMP="$(mktemp)"
-    printf 'PREV_IMAGE_REF=%s\nPREV_IMAGE_ID=%s\n' "$CUR_IMAGE" "$CUR_ID" > "$META_TMP"
-    run_root cp "$META_TMP" "$INSTALL_DIR/.previous-image"
-    rm -f "$META_TMP"
-
-    LOCAL_IMAGE=0
-    if [ "$DISTRIBUTION" = cloudflare ] && [ "${CUR_IMAGE#outpost-cloudflare:}" != "$CUR_IMAGE" ]; then
-      [ -z "$TARGET_VERSION" ] || [ "$TARGET_VERSION" = latest ] || err "The preview channel only serves the latest build."
-      NEW_IMAGE="$(download_outpost_image "$DOCKER_CMD")" || err "Docker download failed. Current image retained."
-      set_env_var "OUTPOST_IMAGE" "$NEW_IMAGE"
-      LOCAL_IMAGE=1
-    elif [ -n "$TARGET_VERSION" ]; then
-      case "$TARGET_VERSION" in
-        latest) NEW_IMAGE="ghcr.io/${REPO}:latest" ;;
-        v*) NEW_IMAGE="ghcr.io/${REPO}:${TARGET_VERSION}" ;;
-        *) NEW_IMAGE="ghcr.io/${REPO}:v${TARGET_VERSION}" ;;
-      esac
-      set_env_var "OUTPOST_IMAGE" "$NEW_IMAGE"
-    fi
-
-    log "Updating the panel container..."
-    if ! (cd "$INSTALL_DIR" && {
-      if [ "$LOCAL_IMAGE" -eq 1 ]; then
-        $DOCKER_CMD compose up -d --pull never
-      else
-        $DOCKER_CMD compose pull && $DOCKER_CMD compose up -d
-      fi
-    }); then
-      log "compose pull or up failed. Attempting automatic rollback..."
-      rollback_install
-      exit 1
-    fi
-    if wait_health; then
-      NEW_VER="$($DOCKER_CMD exec gaksch-outpost outpost --version 2>/dev/null || echo "updated")"
-      log "Outpost updated cleanly (${NEW_VER}). Run 'outpost-ctl rollback' if needed."
-    else
-      log "New version failed health check! Attempting automatic rollback..."
-      rollback_install
-      exit 1
-    fi
+    update_docker
   elif [ -x /usr/local/bin/outpost ]; then
+    backup_db
     OS_NAME="$(uname -s | tr '[:upper:]' '[:lower:]')"
     ARCH_RAW="$(uname -m)"
     case "$ARCH_RAW" in
@@ -810,7 +906,9 @@ case "$CMD" in
     update_install "$@"
     ;;
   rollback)
-    rollback_install
+    case "${1:-}" in ""|--restore-db) ;; *) err "Usage: rollback [--restore-db]" ;; esac
+    if [ "${1:-}" = --restore-db ] && [ ! -f "$INSTALL_DIR/docker-compose.yml" ]; then err "Database rollback is Docker only."; fi
+    rollback_install "${1:-}"
     ;;
   uninstall)
     exec sh "$INSTALL_DIR/uninstall.sh" --dir "$INSTALL_DIR" "$@"
@@ -825,15 +923,18 @@ if run_root mkdir -p /usr/local/bin 2>/dev/null; then
 fi
 rm -f "$CTL_TMP"
 
+if [ "$REUSE" = 1 ]; then
+  exec /usr/local/bin/outpost-ctl update
+fi
 # Wait for health endpoint
 log "Waiting for Outpost to become healthy..."
 i=0
 READY=0
 while [ "$i" -lt 30 ]; do
-  if need_cmd curl && curl -fsS "http://127.0.0.1:${PORT}/api/system/health" >/dev/null 2>&1; then
+  if need_cmd curl && curl -fsS --max-time 3 "http://127.0.0.1:${PORT}/api/system/health" >/dev/null 2>&1; then
     READY=1
     break
-  elif need_cmd wget && wget -qO- "http://127.0.0.1:${PORT}/api/system/health" >/dev/null 2>&1; then
+  elif need_cmd wget && wget -T 3 -t 1 -qO- "http://127.0.0.1:${PORT}/api/system/health" >/dev/null 2>&1; then
     READY=1
     break
   fi

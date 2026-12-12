@@ -21,6 +21,9 @@ with TemporaryDirectory() as temp:
         text = path.read_text().replace("Gaksch Outpost", "Outpost CI Fixture")
         text = text.replace(r"Gaksch\Outpost", r"OutpostCI\Fixture").replace("gaksch-outpost-windows", "outpost-ci-fixture")
         path.write_text(text)
+    # A silent lifecycle fixture must not compete with a real panel's default ports.
+    nsi.write_text(nsi.read_text().replace('StrCpy $PortArgs ""',
+                                           'StrCpy $PortArgs "-Port 19883 -SftpPort 19884"'))
     text = ps.read_text()
     # Substitute the engine and readiness boundary only in these temporary copies.
     text = text[:text.index("function Invoke-Docker")] + """

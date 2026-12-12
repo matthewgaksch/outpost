@@ -1,6 +1,16 @@
 # Changelog
 
-## Unreleased
+## 1.0.0-rc.1
+
+- Signed Docker preview manifest and per-architecture checksums. The installer
+  preserves the dashboard and SFTP ports and rejects older signed builds.
+- A failed Docker upgrade rolls back the panel and its database together.
+  Restores validate the staged archive before stopping a running game.
+- Initial administrator creation is atomic across connections. Browser setup
+  and login reject cross-site origins. API responses default to no-store.
+- S3 requires a public HTTPS endpoint. Multipart uploads verify completion and
+  retain the local archive on failure. Check existing storage before upgrading.
+- Windows installer tests use separate ports so they can run beside a real panel.
 
 - New servers no longer enable "Auto-start on boot" by default; it is an
   explicit opt-in during creation (and can be changed later in Settings).
