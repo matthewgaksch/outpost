@@ -17,11 +17,34 @@ const panel = spawn(process.argv[2] || './bin/outpost', [], {
   stdio: 'ignore',
 });
 const fixture = randomUUID();
-const profile = join(root, 'chrome');
-const chrome = spawn(process.env.CHROME_BIN || 'google-chrome', [
-  '--headless=new', '--remote-debugging-port=0', '--no-first-run', '--disable-background-networking',
-  '--user-data-dir=' + profile, 'about:blank',
-], { stdio: 'ignore' });
+// Start Chrome after the disposable panel finishes initializing storage.
+// Give slow hosted runners a fresh profile on one startup retry. Never
+// retry failed browser assertions or weaken the browser sandbox.
+async function startChrome() {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const profile = await mkdtemp(join(tmpdir(), 'outpost-chrome-'));
+    const child = spawn(process.env.CHROME_BIN || 'google-chrome', [
+      '--headless=new', '--remote-debugging-port=0', '--no-first-run',
+      '--disable-background-networking', '--disable-dev-shm-usage',
+      '--user-data-dir=' + profile, 'about:blank',
+    ], { stdio: ['ignore', 'ignore', 'pipe'] });
+    let log = '';
+    child.stderr.on('data', data => { log = (log + data).slice(-1800); });
+    let launchError;
+    child.on('error', error => { launchError = error; });
+    const deadline = Date.now() + 30000;
+    while (!launchError && child.exitCode === null && child.signalCode === null && Date.now() < deadline) {
+      const endpoint = await readFile(join(profile, 'DevToolsActivePort'), 'utf8').catch(() => '');
+      if (/^\d+\n\/devtools\/browser\/.+/.test(endpoint)) return { child, profile, endpoint };
+      await delay(100);
+    }
+    child.kill('SIGTERM');
+    await delay(500);
+    await rm(profile, { recursive: true, force: true, maxRetries: 4 });
+    if (attempt === 1) throw Error('Chrome failed to start: ' + (launchError || log));
+  }
+}
+let chrome;
 const sockets = [];
 const outcomes = [];
 
@@ -92,8 +115,8 @@ try {
   const user = await api('/api/users', { username, email:username+'@example.test', password:fixture, role:'user' }, 201, token);
   const server = await api('/api/servers', {name:'Browser Smoke '+tag,game:'terraria',variant:'vanilla',version:'latest',start_now:false}, 201, token);
 
-  const endpoint = await until(() => readFile(profile + '/DevToolsActivePort','utf8'), 'Chrome debugging endpoint');
-  const [port, path] = endpoint.trim().split('\n');
+  chrome = await startChrome();
+  const [port, path] = chrome.endpoint.trim().split('\n');
   const devtools = 'http://127.0.0.1:' + port;
   browser = await connect('ws://127.0.0.1:' + port + path);
   const [target] = await (await fetch(devtools + '/json/list')).json();
@@ -193,9 +216,10 @@ try {
 } finally {
   for (const outcome of outcomes) console.log(outcome);
   for (const socket of sockets) socket.close();
-  chrome.kill('SIGTERM');
+  chrome?.child.kill('SIGTERM');
   panel.kill('SIGTERM');
   await delay(750);
+  if (chrome) await rm(chrome.profile, { recursive: true, force: true, maxRetries: 4 });
   await rm(root, { recursive: true, force: true, maxRetries: 4 });
   if (outcomes.some(outcome => outcome.startsWith('FAIL'))) process.exitCode = 1;
 }
