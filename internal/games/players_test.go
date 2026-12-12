@@ -34,18 +34,42 @@ func TestReadJoinedPlayersAndStats(t *testing.T) {
 	if len(joined) != 2 || joined[0].Name != "alice" {
 		t.Fatalf("unexpected joined: %+v", joined)
 	}
-	if err := os.MkdirAll(filepath.Join(dataDir, "stats"), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Join(dataDir, "world", "stats"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	stats := `{"stats":{"minecraft:custom":{"minecraft:play_time":72000,"minecraft:deaths":3,"minecraft:leave_game":5}}}`
-	if err := os.WriteFile(filepath.Join(dataDir, "stats", "abc-123.json"), []byte(stats), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dataDir, "world", "stats", "abc-123.json"), []byte(stats), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	got := ReadJavaPlayerStats(dataDir, "abc-123")
+	got := ReadJavaPlayerStats(dataDir, JavaStatsDirectory(dataDir), "abc-123")
 	if got.PlaytimeSeconds != 3600 || got.Deaths != 3 || got.Sessions != 5 || got.LastPlayed.IsZero() {
 		t.Fatalf("unexpected stats: %+v", got)
 	}
 	if missing := ReadJoinedPlayers(filepath.Join(dataDir, "nope")); len(missing) != 0 {
 		t.Fatal("missing usercache should be empty")
+	}
+}
+
+func TestConfiguredJavaWorld(t *testing.T) {
+	root := t.TempDir()
+	set := func(world string) {
+		if err := os.WriteFile(filepath.Join(root, "server.properties"), []byte("level-name="+world+"\r\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	set("Custom World")
+	dir := filepath.Join(root, "Custom World", "stats")
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "player.json"), []byte(`{"stats":{"minecraft:custom":{"minecraft:deaths":7}}}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if got := ReadJavaPlayerStats(root, JavaStatsDirectory(root), "player"); got.Deaths != 7 {
+		t.Fatalf("%+v", got)
+	}
+	set("../elsewhere")
+	if JavaStatsDirectory(root) != "" {
+		t.Fatal("accepted outside world")
 	}
 }

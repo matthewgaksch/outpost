@@ -1,6 +1,7 @@
 package api
 
 import (
+	"github.com/matthewgaksch/outpost/internal/models"
 	"net/http"
 	"testing"
 )
@@ -87,5 +88,32 @@ func TestFabricCrossplayCreation(t *testing.T) {
 	})
 	if resp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("forge cross-play should be rejected: %d", resp.StatusCode)
+	}
+}
+
+func TestCrossplayAllocationPreservesNewSettings(t *testing.T) {
+	panel, client, base := newTestAPI(t)
+	_, session := doJSONReq(t, client, "POST", base+"/api/auth/setup", "", map[string]string{"username": "admin", "email": "admin@example.test", "password": "fixture-password"})
+	_, result := doJSONReq(t, client, "POST", base+"/api/servers", session["token"].(string), map[string]any{"name": "Paper", "game": "minecraft-java", "variant": "paper", "version": "26.3", "accept_eula": true, "start_now": false})
+	old, err := panel.db.GetServer(result["id"].(string))
+	if err != nil {
+		t.Fatal(err)
+	}
+	latest := *old
+	latest.Name = "Edited"
+	latest.AutoStart = true
+	if err := panel.db.UpdateServer(&latest); err != nil {
+		t.Fatal(err)
+	}
+	allocation := models.PortAllocation{Port: 19132, Protocol: "both"}
+	if err := panel.db.EnableCrossplay(old, allocation); err != nil {
+		t.Fatal(err)
+	}
+	if err := panel.db.EnableCrossplay(old, allocation); err == nil {
+		t.Fatal("duplicate enable accepted")
+	}
+	got, err := panel.db.GetServer(old.ID)
+	if err != nil || got.Name != "Edited" || !got.AutoStart || len(got.ExtraPorts) != 1 {
+		t.Fatalf("%+v %v", got, err)
 	}
 }

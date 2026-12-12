@@ -4,6 +4,7 @@ import (
 	"net/http"
 
 	"github.com/matthewgaksch/outpost/internal/auth"
+	"github.com/matthewgaksch/outpost/internal/db"
 	"github.com/matthewgaksch/outpost/internal/games"
 	"github.com/matthewgaksch/outpost/internal/models"
 )
@@ -37,10 +38,10 @@ func (s *Server) handleCheckCrossplayPlugins(w http.ResponseWriter, r *http.Requ
 }
 
 type crossplayPreview struct {
-	Eligible bool                   `json:"eligible"`
-	Reason   string                 `json:"reason,omitempty"`
-	Platform string                 `json:"platform,omitempty"`
-	Content  []games.ServerContent  `json:"content"`
+	Eligible bool                  `json:"eligible"`
+	Reason   string                `json:"reason,omitempty"`
+	Platform string                `json:"platform,omitempty"`
+	Content  []games.ServerContent `json:"content"`
 }
 
 // handlePreviewCrossplayEnable validates that a server can gain managed
@@ -116,16 +117,25 @@ func (s *Server) handleEnableCrossplay(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.portsMu.Lock()
+	current, err := s.db.GetServer(srv.ID)
+	if err != nil || current.GeyserPort != 0 || current.Game != srv.Game || current.Variant != srv.Variant || current.Version != srv.Version {
+		s.portsMu.Unlock()
+		writeError(w, http.StatusConflict, "server changed during compatibility checks, review and retry")
+		return
+	}
+	srv = current
 	geyserPort, err := s.allocateGeyserPort(srv.Port, srv.ExtraPorts)
 	if err != nil {
 		s.portsMu.Unlock()
 		writeError(w, http.StatusConflict, err.Error())
 		return
 	}
-	srv.GeyserPort = geyserPort
-	srv.ExtraPorts = append(srv.ExtraPorts, models.PortAllocation{Port: geyserPort, Protocol: "both", Label: "Bedrock (Geyser)"})
-	err = s.db.UpdateServer(srv)
+	err = s.db.EnableCrossplay(srv, models.PortAllocation{Port: geyserPort, Protocol: "both", Label: "Bedrock (Geyser)"})
 	s.portsMu.Unlock()
+	if err == db.ErrNotFound {
+		writeError(w, http.StatusConflict, "server changed, review and retry")
+		return
+	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return

@@ -214,6 +214,36 @@ func (d *DB) ListServersForUser(userID string) ([]models.Server, error) {
 	return d.scanServers(rows)
 }
 
+// EnableCrossplay only changes the allocation. Never write an earlier
+// snapshot of unrelated settings back after network compatibility checks.
+func (d *DB) EnableCrossplay(s *models.Server, allocation models.PortAllocation) error {
+	previous, err := json.Marshal(s.ExtraPorts)
+	if err != nil {
+		return err
+	}
+	ports := append(s.ExtraPorts, allocation)
+	data, err := json.Marshal(ports)
+	if err != nil {
+		return err
+	}
+	now := time.Now().UTC()
+	result, err := d.sql.Exec(`UPDATE servers SET geyser_port=?,extra_ports_json=?,updated_at=?
+      WHERE id=? AND game=? AND variant=? AND version=? AND port=? AND geyser_port=0 AND extra_ports_json=?`,
+		allocation.Port, string(data), now, s.ID, s.Game, s.Variant, s.Version, s.Port, string(previous))
+	if err != nil {
+		return err
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return ErrNotFound
+	}
+	s.GeyserPort, s.ExtraPorts, s.UpdatedAt = allocation.Port, ports, now
+	return nil
+}
+
 func (d *DB) UpdateServer(s *models.Server) error {
 	s.UpdatedAt = time.Now().UTC()
 	if s.ExtraPorts == nil {

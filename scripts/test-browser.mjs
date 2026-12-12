@@ -1,0 +1,201 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { setTimeout as delay } from 'node:timers/promises';
+
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { randomUUID } from 'node:crypto';
+
+// Only run against a new, disposable local instance started by this test.
+const root = await mkdtemp(join(tmpdir(), 'outpost-browser-'));
+const base = 'http://127.0.0.1:18743';
+const panel = spawn(process.argv[2] || './bin/outpost', [], {
+  env: { ...process.env, OUTPOST_DATA_DIR: root, OUTPOST_HOST_DATA_DIR: root,
+    OUTPOST_LISTEN: '127.0.0.1:18743', OUTPOST_SFTP_ENABLED: 'false',
+    OUTPOST_DOCKER_HOST: 'unix://' + join(root, 'offline.sock') },
+  stdio: 'ignore',
+});
+const fixture = randomUUID();
+const profile = join(root, 'chrome');
+const chrome = spawn(process.env.CHROME_BIN || 'google-chrome', [
+  '--headless=new', '--remote-debugging-port=0', '--no-first-run', '--disable-background-networking',
+  '--user-data-dir=' + profile, 'about:blank',
+], { stdio: 'ignore' });
+const sockets = [];
+const outcomes = [];
+
+async function until(fn, label, maxMs = 8500) {
+  let last;
+  for (const deadline = Date.now() + maxMs; Date.now() < deadline;) {
+    try { const value = await fn(); if (value) return value; }
+    catch (err) { last = err; }
+    await delay(55);
+  }
+  throw Error('Timed out: ' + label, { cause: last });
+}
+
+async function api(path, payload, expected, token, method = 'POST') {
+  const res = await fetch(base + path, {
+    method, headers: {
+      ...(payload ? {'content-type':'application/json'} : {}),
+      ...(token ? { authorization: 'Bearer ' + token } : {}),
+    },
+    ...(payload ? { body: JSON.stringify(payload) } : {}),
+  });
+  assert.equal(res.status, expected, path + ' HTTP status');
+  return res.json();
+}
+
+function connect(url) {
+  return new Promise((resolve, reject) => {
+    const ws = new WebSocket(url);
+    sockets.push(ws);
+    const pending = new Map();
+    const events = [];
+    let id = 0;
+    ws.addEventListener('error', reject, { once: true });
+    ws.addEventListener('message', ({data}) => {
+      const msg = JSON.parse(data);
+      if (msg.id) {
+        const task = pending.get(msg.id);
+        pending.delete(msg.id);
+        if (msg.error) task.reject(Error(msg.error.message));
+        else task.resolve(msg.result);
+      } else events.push(msg);
+    });
+    ws.addEventListener('open', () => resolve({
+      events,
+      send(method, params = {}) {
+        return new Promise((resolve, reject) => {
+          const next = ++id;
+          pending.set(next, { resolve, reject });
+          ws.send(JSON.stringify({ id: next, method, params }));
+        });
+      },
+    }), { once: true });
+  });
+}
+
+let browser;
+try {
+  const status = await until(() => api('/api/auth/setup-status', null, 200, null, 'GET'), 'panel startup');
+  await delay(200);
+  assert(panel.exitCode === null && status.needs_setup, 'Requires a fresh local panel');
+  if (status.needs_setup) {
+    await api('/api/auth/setup', {username:'auditadmin',email:'admin@example.test',password:fixture}, 201);
+  }
+  const login = await api('/api/auth/login', { login:'auditadmin', password:fixture }, 200);
+  const {token} = login;
+  const tag = Date.now().toString().slice(-6);
+  const username = 'audituser' + tag;
+  const user = await api('/api/users', { username, email:username+'@example.test', password:fixture, role:'user' }, 201, token);
+  const server = await api('/api/servers', {name:'Browser Smoke '+tag,game:'terraria',variant:'vanilla',version:'latest',start_now:false}, 201, token);
+
+  const endpoint = await until(() => readFile(profile + '/DevToolsActivePort','utf8'), 'Chrome debugging endpoint');
+  const [port, path] = endpoint.trim().split('\n');
+  const devtools = 'http://127.0.0.1:' + port;
+  browser = await connect('ws://127.0.0.1:' + port + path);
+  const [target] = await (await fetch(devtools + '/json/list')).json();
+  const page = await connect(target.webSocketDebuggerUrl);
+  await page.send('Page.enable');
+  await page.send('Network.enable');
+  await page.send('Page.addScriptToEvaluateOnNewDocument', {source: `
+    window.auditSockets = [];
+    window.WebSocket = class extends window.WebSocket {
+      constructor(...args) { super(...args); window.auditSockets.push(this); }
+    };
+  `});
+
+  async function evalUI(expression) {
+    const result = await page.send('Runtime.evaluate', { expression, awaitPromise:true, returnByValue:true });
+    if (result.exceptionDetails) throw Error(result.exceptionDetails.exception?.description ?? result.exceptionDetails.text);
+    return result.result.value;
+  }
+  async function nav(path) { await page.send('Page.navigate', {url:base + path}); }
+  const text = str => evalUI('document.body.innerText.includes(' + JSON.stringify(str) + ')');
+  async function signIn(user) {
+    await until(() => text('Sign In'), 'sign-in form');
+    await evalUI(`(() => {
+      const inputs = document.querySelectorAll('form input');
+      const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set;
+      [${JSON.stringify(user)}, ${JSON.stringify(fixture)}].forEach((val, i) => {
+        set.call(inputs[i],val);
+        inputs[i].dispatchEvent(new Event('input',{bubbles:true}));
+      });
+    })()`);
+    await evalUI('document.querySelector("form button[type=submit]").click()');
+  }
+  async function check(label, fn) {
+    try { await fn(); outcomes.push('PASS ' + label); }
+    catch (err) { outcomes.push('FAIL ' + label + ' (' + err.message + ')'); }
+  }
+  async function clickCopy() {
+    const point = await evalUI(`(() => {
+      const button = document.querySelector('button:has(svg.lucide-copy),button:has(svg.lucide-check)');
+      button.scrollIntoView({block:'center'});
+      const box = button.getBoundingClientRect();
+      return {x: box.x + box.width / 2,y: box.y + box.height / 2};
+    })()`);
+    await page.send('Input.dispatchMouseEvent',{type:'mousePressed',button:'left',clickCount:1,...point});
+    await page.send('Input.dispatchMouseEvent',{type:'mouseReleased',button:'left',clickCount:1,...point});
+  }
+  await nav('/');
+  await check('Browser sign-in with a real backend session cookie', async () => {
+    await signIn('auditadmin');
+    await until(() => text(server.name), 'authenticated server listing');
+    assert((await page.send('Network.getCookies',{urls:[base]})).cookies.some(c => c.httpOnly));
+  });
+  await nav('/servers/' + server.id);
+  await check('Authenticated console reconnect after closing the real WebSocket', async () => {
+    await until(() => evalUI('window.auditSockets?.some(ws => ws.readyState === 1)'), 'open console socket');
+    await until(() => text('Live'), 'live console badge');
+    await evalUI('window.auditSockets.find(ws => ws.readyState === 1).close()');
+    await until(() => text('Reconnecting'), 'reconnecting console badge');
+    await until(() => evalUI('window.auditSockets.length >= 2 && window.auditSockets.at(-1).readyState === 1'), 'reopened console socket');
+    await until(() => text('Live'), 'live console badge after reconnect');
+  });
+  await check('Clipboard copy and permission denial', async () => {
+    const permission = {name:'clipboard-write',allowWithoutSanitization:true};
+    await browser.send('Browser.setPermission',{origin:base,permission,setting:'granted'});
+    await browser.send('Browser.setPermission',{origin:base,permission:{name:'clipboard-read',allowWithoutSanitization:true},setting:'granted'});
+    await clickCopy();
+    await until(() => evalUI('Boolean(document.querySelector("button:has(svg.lucide-check)"))'), 'clipboard success feedback');
+    assert.match(await evalUI('navigator.clipboard.readText()'), /:\d+$/);
+    for (const allowWithoutSanitization of [false,true]) {
+      await browser.send('Browser.setPermission',{origin:base,permission:{name:'clipboard-write',allowWithoutSanitization},setting:'denied'});
+    }
+    await clickCopy();
+    await until(() => text('Could not copy the address.'), 'clipboard denial feedback');
+  });
+  await check('Java Players and Minecraft tools load on demand', async () => {
+    const java = await api('/api/servers', {name:'Browser Java '+tag,game:'minecraft-java',
+      variant:'paper',version:'26.3',accept_eula:true,start_now:false}, 201, token);
+    assert.equal(java.auto_start, false);
+    await nav('/servers/' + java.id + '/players');
+    await until(() => text('Total Joined'), 'Java player roster');
+    await nav('/servers/' + java.id + '/tools');
+    await until(() => text('Pre-generate Chunks'), 'Chunky controls');
+    await until(() => text("Chunky isn't installed"), 'Chunky status');
+  });
+  await page.send('Network.clearBrowserCookies');
+  await nav('/users');
+  await check('Non-admin direct /users navigation returns to the dashboard', async () => {
+    await signIn(username);
+    await until(() => evalUI('location.pathname === "/" && document.querySelector("main h1")?.textContent === "Servers"'), 'redirect to dashboard');
+  });
+  await check('Real API 401 clears an authenticated browser session', async () => {
+    await api('/api/users/' + user.id, { password:fixture+'-replaced' }, 200, token, 'PUT');
+    await until(() => text('Sign In'), 'sign-in form after session invalidation', 11000);
+    assert(page.events.some(event => event.method === 'Network.responseReceived' &&
+      event.params.response.status === 401 && event.params.response.url === base + '/api/servers'));
+  });
+} finally {
+  for (const outcome of outcomes) console.log(outcome);
+  for (const socket of sockets) socket.close();
+  chrome.kill('SIGTERM');
+  panel.kill('SIGTERM');
+  await delay(750);
+  await rm(root, { recursive: true, force: true, maxRetries: 4 });
+  if (outcomes.some(outcome => outcome.startsWith('FAIL'))) process.exitCode = 1;
+}

@@ -303,24 +303,84 @@ func ensureCrossplayPlugins(ctx context.Context, dataDir, platform, mcVersion st
 	return nil
 }
 
-// syncFabricCrossplayMods copies the managed Fabric builds into mods/, where
-// the Fabric loader picks them up. Managed filenames are stable, so updated
-// builds simply replace the previous copy.
+// Build a complete sibling tree before swapping. The lifecycle lock keeps
+// the server stopped. Link unmanaged files so large modpacks aren't copied
+// on every startup and user files keep their original permissions.
 func syncFabricCrossplayMods(dataDir string) error {
-	modsDir := filepath.Join(dataDir, "mods")
-	if err := os.MkdirAll(modsDir, 0o755); err != nil {
+	dest := filepath.Join(dataDir, "mods")
+	if err := files.RecoverServerDataDir(dest); err != nil {
 		return err
 	}
-	for _, filename := range []string{geyserFabricJar, floodgateFabricJar, fabricAPIJar} {
-		source, err := os.ReadFile(filepath.Join(dataDir, crossplayDir, filename))
+	root, err := os.OpenRoot(dataDir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	managed := map[string]bool{geyserFabricJar: true, floodgateFabricJar: true, fabricAPIJar: true}
+	if info, err := root.Lstat("mods"); err == nil && !info.IsDir() {
+		return errors.New("mods must be a directory")
+	} else if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if err := root.MkdirAll("mods", 0755); err != nil {
+		return err
+	}
+	stage, err := os.MkdirTemp(dataDir, ".fabric-mods-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(stage)
+	err = filepath.WalkDir(dest, func(path string, entry os.DirEntry, err error) error {
 		if err != nil {
-			return fmt.Errorf("managed cross-play mod %s is missing: %w", filename, err)
-		}
-		if err := atomicWriteFile(filepath.Join(modsDir, filename), source, 0o644); err != nil {
 			return err
 		}
+		rel, err := filepath.Rel(dest, path)
+		if err != nil {
+			return err
+		}
+		target := filepath.Join(stage, rel)
+		if entry.Type()&os.ModeSymlink != 0 {
+			return errors.New("cannot safely stage symbolic links in mods")
+		}
+		if managed[rel] {
+			if !entry.Type().IsRegular() {
+				return fmt.Errorf("expected regular mod file %s", rel)
+			}
+			return nil
+		}
+		if entry.IsDir() {
+			if rel == "." {
+				return os.Chmod(stage, 0755)
+			}
+			return os.Mkdir(target, 0755)
+		}
+		if !entry.Type().IsRegular() {
+			return fmt.Errorf("unsupported mod entry %s", rel)
+		}
+		return os.Link(path, target)
+	})
+	if err != nil {
+		return err
 	}
-	return nil
+	for name := range managed {
+		src, err := root.Open(filepath.Join(crossplayDir, name))
+		if err != nil {
+			return fmt.Errorf("read managed mod %s: %w", name, err)
+		}
+		target, err := os.OpenFile(filepath.Join(stage, name), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0644)
+		if err != nil {
+			src.Close()
+			return err
+		}
+		n, copyErr := io.Copy(target, io.LimitReader(src, (128<<20)+1))
+		if err := errors.Join(copyErr, src.Close(), target.Sync(), target.Close()); err != nil {
+			return err
+		}
+		if n == 0 || n > 128<<20 {
+			return fmt.Errorf("invalid size for managed mod %s", name)
+		}
+	}
+	return files.ReplaceServerDataDir(stage, dest, nil)
 }
 
 // ServerContent is one user-installed mod or plugin jar found in a server

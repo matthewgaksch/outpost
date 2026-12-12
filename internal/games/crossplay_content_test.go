@@ -91,3 +91,50 @@ func TestFabricCrossplayPrepareSyncsModsWithoutPluginArgs(t *testing.T) {
 		}
 	}
 }
+
+func TestFabricModSetRollbackAndRecovery(t *testing.T) {
+	data := t.TempDir()
+	mods := filepath.Join(data, "mods")
+	src := filepath.Join(data, crossplayDir)
+	for _, dir := range []string{mods, src} {
+		if err := os.Mkdir(dir, 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	names := []string{geyserFabricJar, floodgateFabricJar, fabricAPIJar}
+	for _, name := range append(names, "personal.jar") {
+		if err := os.WriteFile(filepath.Join(mods, name), []byte("original"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put := func(name string) {
+		if err := os.WriteFile(filepath.Join(src, name), []byte("new"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put(names[0])
+	put(names[1])
+	if err := syncFabricCrossplayMods(data); err == nil {
+		t.Fatal("incomplete update accepted")
+	}
+	check := func(name, want string) {
+		b, err := os.ReadFile(filepath.Join(mods, name))
+		if err != nil || string(b) != want {
+			t.Fatalf("%s = %q, %v", name, b, err)
+		}
+	}
+	for _, name := range names {
+		check(name, "original")
+	}
+	if err := os.Rename(mods, filepath.Join(data, ".mods.hold")); err != nil {
+		t.Fatal(err)
+	}
+	put(names[2])
+	if err := syncFabricCrossplayMods(data); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range names {
+		check(name, "new")
+	}
+	check("personal.jar", "original")
+}

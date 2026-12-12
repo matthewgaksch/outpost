@@ -25,15 +25,15 @@ type playerOverviewEntry struct {
 }
 
 type playersOverview struct {
-	Game             string              `json:"game"`
-	HistoryAvailable bool                `json:"history_available"`
-	WhitelistEnabled bool                `json:"whitelist_enabled"`
+	Game             string                `json:"game"`
+	HistoryAvailable bool                  `json:"history_available"`
+	WhitelistEnabled bool                  `json:"whitelist_enabled"`
 	Whitelist        []playerOverviewEntry `json:"whitelist"`
 	Players          []playerOverviewEntry `json:"players"`
-	OnlineNow        []string            `json:"online_now"`
-	TotalJoined      int                 `json:"total_joined"`
-	TotalPlaytimeSec int64               `json:"total_playtime_seconds"`
-	TotalDeaths      int64               `json:"total_deaths"`
+	OnlineNow        []string              `json:"online_now"`
+	TotalJoined      int                   `json:"total_joined"`
+	TotalPlaytimeSec int64                 `json:"total_playtime_seconds"`
+	TotalDeaths      int64                 `json:"total_deaths"`
 }
 
 type bedrockAllowlistEntry struct {
@@ -99,8 +99,9 @@ func (s *Server) handleGetPlayersOverview(w http.ResponseWriter, r *http.Request
 			banned[strings.ToLower(entry.Name)] = true
 		}
 		seen := map[string]bool{}
+		statsDir := games.JavaStatsDirectory(dataDir)
 		for _, joined := range games.ReadJoinedPlayers(dataDir) {
-			stats := games.ReadJavaPlayerStats(dataDir, joined.UUID)
+			stats := games.ReadJavaPlayerStats(dataDir, statsDir, joined.UUID)
 			entry := playerOverviewEntry{
 				Name: joined.Name, UUID: joined.UUID,
 				Online:          online[strings.ToLower(joined.Name)],

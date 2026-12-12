@@ -14,6 +14,10 @@ func ParseKeyValueFile(path string) (map[string]string, error) {
 	if err != nil {
 		return nil, err
 	}
+	return parseKeyValue(b), nil
+}
+
+func parseKeyValue(b []byte) map[string]string {
 	res := make(map[string]string)
 	lines := strings.Split(strings.ReplaceAll(string(b), "\r\n", "\n"), "\n")
 	for _, line := range lines {
@@ -31,7 +35,7 @@ func ParseKeyValueFile(path string) (map[string]string, error) {
 			res[key] = val
 		}
 	}
-	return res, nil
+	return res
 }
 
 // WriteKeyValueFile updates existing keys in-place while preserving comments, blank lines,

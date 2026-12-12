@@ -78,12 +78,50 @@ func (s *Service) CheckAll(ctx context.Context) {
 			continue
 		}
 		if updateAvailable && srv.AutoUpdate {
-			s.announceAutoUpdate(ctx, srv)
-			if err := s.ApplyUpdate(ctx, srv); err != nil {
+			announced := s.announceAutoUpdate(ctx, srv)
+			if err := s.applyAutomatic(ctx, srv, announced); err != nil {
 				log.Printf("auto-update failed for %s: %v", srv.Name, err)
 			}
 		}
 	}
+}
+
+// The countdown deliberately does not hold the lifecycle lock. Re-read the
+// decision under that lock so an administrator can cancel or change builds.
+func (s *Service) applyAutomatic(ctx context.Context, snapshot *models.Server, announced bool) error {
+	apply := func() error {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-s.stopCh:
+			return nil
+		default:
+		}
+		current, err := s.db.GetServer(snapshot.ID)
+		if err != nil {
+			return err
+		}
+		if !current.AutoUpdate || current.Game != snapshot.Game || current.Variant != snapshot.Variant ||
+			current.Version != snapshot.Version || current.InstalledBuild != snapshot.InstalledBuild ||
+			current.LatestBuild != snapshot.LatestBuild || current.GeyserPort != snapshot.GeyserPort {
+			if announced && s.runtime != nil {
+				_ = s.runtime.SendConsoleQuery(current.ID, "say Automatic update cancelled because server settings changed.")
+			}
+			return nil
+		}
+		work := ctx
+		if s.runtime != nil {
+			work = s.runtime.DetachedContext()
+			if announced {
+				_ = s.runtime.SendConsoleQuery(current.ID, "say Restarting now to apply the update. Back in about a minute!")
+			}
+		}
+		return s.ApplyUpdateUnderLock(work, current)
+	}
+	if s.runtime == nil {
+		return apply()
+	}
+	return s.runtime.WithServerLock(snapshot.ID, apply)
 }
 
 // autoUpdateWarningSteps counts down an in-game warning before an automatic
@@ -107,28 +145,27 @@ func autoUpdateWarningMessage(remaining time.Duration) string {
 // automatic update restarts their server. Only Minecraft servers get the
 // countdown (they understand `say`); other games update as before. A console
 // failure never blocks the update.
-func (s *Service) announceAutoUpdate(ctx context.Context, srv *models.Server) {
+func (s *Service) announceAutoUpdate(ctx context.Context, srv *models.Server) bool {
 	if s.runtime == nil {
-		return
+		return false
 	}
 	if srv.Game != "minecraft-java" && srv.Game != "minecraft-bedrock" {
-		return
+		return false
 	}
 	running, err := s.runtime.ContainerRunning(ctx, srv)
 	if err != nil || !running {
-		return
+		return false
 	}
 	for _, step := range autoUpdateWarningSteps {
-		if err := s.runtime.SendCommand(srv.ID, "say "+autoUpdateWarningMessage(step.remaining)); err != nil {
+		if err := s.runtime.SendConsoleQuery(srv.ID, "say "+autoUpdateWarningMessage(step.remaining)); err != nil {
 			log.Printf("auto-update: could not announce restart on %s: %v", srv.Name, err)
-			return
+			return false
 		}
 		if !s.waitForAnnouncement(ctx, step.wait) {
-			return
+			return false
 		}
 	}
-	_ = s.runtime.SendCommand(srv.ID, "say Restarting now to apply the update. Back in about a minute!")
-	log.Printf("auto-update: announced restart to players on %s", srv.Name)
+	return true
 }
 
 func (s *Service) waitForAnnouncement(ctx context.Context, wait time.Duration) bool {

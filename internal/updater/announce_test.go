@@ -2,6 +2,8 @@ package updater
 
 import (
 	"context"
+	"github.com/matthewgaksch/outpost/internal/db"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -47,5 +49,41 @@ func TestAutoUpdateWarningStepsCountdown(t *testing.T) {
 	}
 	if autoUpdateWarningSteps[0].remaining != 5*time.Minute {
 		t.Fatal("first warning should be at five minutes")
+	}
+}
+
+func TestAutoUpdateRechecksAfterCountdown(t *testing.T) {
+	database, err := db.OpenPath(filepath.Join(t.TempDir(), "panel.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	user := &models.User{ID: "owner", Username: "owner", Email: "owner@example.test", PasswordHash: "unused", Role: models.RoleAdmin}
+	if err := database.CreateUser(user); err != nil {
+		t.Fatal(err)
+	}
+	srv := &models.Server{ID: "world", ShortID: "abc12345", Name: "World", Game: "minecraft-java", Variant: "paper", Version: "26.3", InstalledBuild: "a", LatestBuild: "b", OwnerID: user.ID, AutoUpdate: true, Port: 25565}
+	if err := database.CreateServer(srv); err != nil {
+		t.Fatal(err)
+	}
+	old := *srv
+	svc := NewService(nil, database, nil, nil)
+	for _, change := range []func(*models.Server){
+		func(s *models.Server) { s.AutoUpdate = false },
+		func(s *models.Server) { s.InstalledBuild = "b" },
+		func(s *models.Server) { s.Variant = "fabric" },
+	} {
+		current := old
+		change(&current)
+		if err := database.UpdateServer(&current); err != nil {
+			t.Fatal(err)
+		}
+		if err := svc.applyAutomatic(context.Background(), &old, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	svc.Stop()
+	if err := svc.applyAutomatic(context.Background(), &old, true); err != nil {
+		t.Fatal(err)
 	}
 }

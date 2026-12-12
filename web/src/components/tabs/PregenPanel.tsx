@@ -27,7 +27,8 @@ export function PregenPanel({ server, notify }: { server: Server; notify: (msg: 
     try {
       setStatus(await api.getPregen(server.id));
     } catch {
-      // Panel stays in its last state; the next poll retries.
+      setStatus(previous => previous?.task?.state === 'running'
+        ? { ...previous, task: { ...previous.task, state: 'unknown' } } : previous);
     }
   }, [server.id]);
 
@@ -53,7 +54,7 @@ export function PregenPanel({ server, notify }: { server: Server; notify: (msg: 
   const radiusNum = parseInt(radius, 10) || 0;
   const chunks = radiusNum > 0 ? estimateChunks(shape, radiusNum) : 0;
   const task = status?.task;
-  const taskActive = task && (task.state === 'running' || task.state === 'paused');
+  const taskActive = task && (['running', 'paused', 'unknown'].includes(task.state));
 
   return (
     <section className="bg-[#18181b] border border-white/[0.08] rounded-2xl p-4 sm:p-6 space-y-4">
@@ -92,7 +93,7 @@ export function PregenPanel({ server, notify }: { server: Server; notify: (msg: 
           {task && (
             <div className="p-3.5 rounded-xl bg-[#222226] border border-white/[0.06] space-y-2">
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                <span className="font-medium text-white capitalize">{task.state}</span>
+                <span className="font-medium text-white capitalize">{task.state === 'unknown' ? 'Status unknown · last saved progress' : task.state}</span>
                 <span className="text-neutral-400">{task.world} · {task.shape} · center {task.center_x}, {task.center_z} · radius {task.radius.toLocaleString()}</span>
               </div>
               <div className="h-2 rounded-full bg-white/[0.08] overflow-hidden">
@@ -112,7 +113,7 @@ export function PregenPanel({ server, notify }: { server: Server; notify: (msg: 
                       <Pause className="w-3.5 h-3.5" /> Pause
                     </button>
                   )}
-                  {task.state === 'paused' && (
+                  {(task.state === 'paused' || task.state === 'unknown') && (
                     <button type="button" disabled={!!busy || !status.server_running} onClick={() => void act('continue', () => api.controlPregen(server.id, 'continue'), 'Pre-generation resumed.')}
                       className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white hover:bg-neutral-200 disabled:opacity-50 text-neutral-950 text-xs font-semibold">
                       <Play className="w-3.5 h-3.5" /> Resume

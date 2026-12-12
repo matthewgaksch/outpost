@@ -2,6 +2,7 @@ package games
 
 import (
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -18,12 +19,13 @@ type JoinedPlayer struct {
 }
 
 func ReadJoinedPlayers(dataDir string) []JoinedPlayer {
-	data, err := os.ReadFile(filepath.Join(dataDir, "usercache.json"))
+	f, err := os.OpenInRoot(dataDir, "usercache.json")
 	if err != nil {
 		return []JoinedPlayer{}
 	}
+	defer f.Close()
 	var out []JoinedPlayer
-	if err := json.Unmarshal(data, &out); err != nil || out == nil {
+	if err := json.NewDecoder(io.LimitReader(f, 16<<20)).Decode(&out); err != nil || out == nil {
 		return []JoinedPlayer{}
 	}
 	return out
@@ -36,23 +38,40 @@ type JavaPlayerStats struct {
 	LastPlayed      time.Time
 }
 
-// ReadJavaPlayerStats reads stats/<uuid>.json, which Minecraft maintains per
-// player. Play time is stored in ticks (20 per second). The file's mtime is
-// the last time the player's stats were saved, a good "last seen" proxy.
-func ReadJavaPlayerStats(dataDir, uuid string) JavaPlayerStats {
-	path := filepath.Join(dataDir, "stats", uuid+".json")
-	var stats JavaPlayerStats
-	if info, err := os.Stat(path); err == nil {
-		stats.LastPlayed = info.ModTime()
+// The stats folder belongs to the configured Java world. Read the
+// properties once per roster and keep all lookups under the server root.
+func JavaStatsDirectory(dataDir string) string {
+	world := "world"
+	if f, err := os.OpenInRoot(dataDir, "server.properties"); err == nil {
+		defer f.Close()
+		data, _ := io.ReadAll(io.LimitReader(f, 1<<20))
+		if name := strings.TrimSpace(parseKeyValue(data)["level-name"]); name != "" {
+			world = name
+		}
 	}
-	data, err := os.ReadFile(path)
+	if !filepath.IsLocal(world) {
+		return ""
+	}
+	return filepath.Join(world, "stats")
+}
+
+func ReadJavaPlayerStats(dataDir, statsDir, uuid string) JavaPlayerStats {
+	var stats JavaPlayerStats
+	if statsDir == "" || uuid == "" || filepath.Base(uuid) != uuid {
+		return stats
+	}
+	f, err := os.OpenInRoot(dataDir, filepath.Join(statsDir, uuid+".json"))
 	if err != nil {
 		return stats
+	}
+	defer f.Close()
+	if info, err := f.Stat(); err == nil {
+		stats.LastPlayed = info.ModTime()
 	}
 	var doc struct {
 		Stats map[string]map[string]int64 `json:"stats"`
 	}
-	if err := json.Unmarshal(data, &doc); err != nil {
+	if err := json.NewDecoder(io.LimitReader(f, 8<<20)).Decode(&doc); err != nil {
 		return stats
 	}
 	custom := doc.Stats["minecraft:custom"]
@@ -83,7 +102,7 @@ func ParseOnlineList(line string) ([]string, bool) {
 	if count == 0 || rest == "" {
 		return []string{}, true
 	}
-	names := make([]string, 0, count)
+	names := make([]string, 0, min(count, 64))
 	for _, name := range strings.Split(rest, ",") {
 		if name = strings.TrimSpace(name); name != "" {
 			names = append(names, name)

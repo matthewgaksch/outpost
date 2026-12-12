@@ -42,6 +42,10 @@ func (s *Server) handleGetPregen(w http.ResponseWriter, r *http.Request) {
 	dataDir := s.cfg.ServerDataDir(srv.ID)
 	status.Installed = games.DetectChunky(dataDir, srv.Variant)
 	task := games.LoadPregenTask(dataDir)
+	if task != nil && task.State == "running" {
+		// A missing reply is not evidence that Chunky has paused.
+		task.State = "unknown"
+	}
 	if status.Installed && status.ServerRunning && s.runtime != nil {
 		mark := s.runtime.ConsoleMark(srv.ID)
 		if err := s.runtime.SendConsoleQuery(srv.ID, "chunky progress"); err == nil {
@@ -66,10 +70,7 @@ func (s *Server) handleGetPregen(w http.ResponseWriter, r *http.Request) {
 			if latest != nil {
 				_ = games.SavePregenTask(dataDir, latest)
 				task = latest
-			} else if task != nil && task.State == "running" {
-				// Chunky keeps saved tasks across restarts but does not run
-				// them until told to continue.
-				task.State = "paused"
+
 			}
 		}
 	}

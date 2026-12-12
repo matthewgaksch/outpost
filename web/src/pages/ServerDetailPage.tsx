@@ -3,15 +3,19 @@ import { api, ApiError } from '../api';
 import type { ContainerStats, GameMetadata, PendingPowerAction, PowerRequestOptions, Server, ServerStatus, SystemInfo, User } from '../types';
 import { GameBadge, StatusBadge } from '../components/ui';
 import { GameIcon } from '../components/GameIcons';
-import { ConsoleTab } from '../components/tabs/ConsoleTab';
-import { FilesTab } from '../components/tabs/FilesTab';
-import { ConfigTab, SoftwareTab } from '../components/tabs/ConfigAndSoftwareTabs';
-import { MinecraftToolsTab } from '../components/tabs/MinecraftToolsTab';
-import { PlayersTab } from '../components/tabs/PlayersTab';
-import { PluginsModsTab } from '../components/tabs/PluginsModsTab';
-import { PublicPageTab } from '../components/tabs/PublicPageTab';
-import { BackupsTab, SchedulesTab } from '../components/tabs/BackupsAndSchedulesTabs';
-import { AccessTab, ActivityTab, ServerSettingsTab } from '../components/tabs/AccessAndSettingsTabs';
+const ConsoleTab = React.lazy(() => import('../components/tabs/ConsoleTab').then(module => ({ default: module.ConsoleTab })));
+const FilesTab = React.lazy(() => import('../components/tabs/FilesTab').then(module => ({ default: module.FilesTab })));
+const ConfigTab = React.lazy(() => import('../components/tabs/ConfigAndSoftwareTabs').then(module => ({ default: module.ConfigTab })));
+const SoftwareTab = React.lazy(() => import('../components/tabs/ConfigAndSoftwareTabs').then(module => ({ default: module.SoftwareTab })));
+const MinecraftToolsTab = React.lazy(() => import('../components/tabs/MinecraftToolsTab').then(module => ({ default: module.MinecraftToolsTab })));
+const PlayersTab = React.lazy(() => import('../components/tabs/PlayersTab').then(module => ({ default: module.PlayersTab })));
+const PluginsModsTab = React.lazy(() => import('../components/tabs/PluginsModsTab').then(module => ({ default: module.PluginsModsTab })));
+const PublicPageTab = React.lazy(() => import('../components/tabs/PublicPageTab').then(module => ({ default: module.PublicPageTab })));
+const BackupsTab = React.lazy(() => import('../components/tabs/BackupsAndSchedulesTabs').then(module => ({ default: module.BackupsTab })));
+const SchedulesTab = React.lazy(() => import('../components/tabs/BackupsAndSchedulesTabs').then(module => ({ default: module.SchedulesTab })));
+const AccessTab = React.lazy(() => import('../components/tabs/AccessAndSettingsTabs').then(module => ({ default: module.AccessTab })));
+const ActivityTab = React.lazy(() => import('../components/tabs/AccessAndSettingsTabs').then(module => ({ default: module.ActivityTab })));
+const ServerSettingsTab = React.lazy(() => import('../components/tabs/AccessAndSettingsTabs').then(module => ({ default: module.ServerSettingsTab })));
 import { Activity, Archive, ArrowLeft, CalendarClock, FolderOpen, Globe, Layers, Package, Settings, Sliders, Terminal, Users, Wrench } from 'lucide-react';
 
 type TabID = 'console' | 'files' | 'config' | 'plugins' | 'tools' | 'players' | 'public' | 'software' | 'backups' | 'schedules' | 'access' | 'activity' | 'settings';
@@ -338,7 +342,8 @@ export function ServerDetailPage({
         ))}
       </div>
 
-      {activeTab === 'console' && (
+      <React.Suspense fallback={<p role="status" className="p-6 text-sm text-neutral-400">Loading server tools…</p>}>
+      {activeTab === 'console'  && (
         <ConsoleTab
           server={server}
           systemInfo={systemInfo}
@@ -400,6 +405,7 @@ export function ServerDetailPage({
           notify={notify}
         />
       )}
+      </React.Suspense>
     </div>
   );
 }
