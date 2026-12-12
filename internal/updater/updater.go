@@ -78,10 +78,69 @@ func (s *Service) CheckAll(ctx context.Context) {
 			continue
 		}
 		if updateAvailable && srv.AutoUpdate {
+			s.announceAutoUpdate(ctx, srv)
 			if err := s.ApplyUpdate(ctx, srv); err != nil {
 				log.Printf("auto-update failed for %s: %v", srv.Name, err)
 			}
 		}
+	}
+}
+
+// autoUpdateWarningSteps counts down an in-game warning before an automatic
+// update restarts a running Minecraft server: warn at 5 minutes, 1 minute,
+// and 10 seconds, then apply the update.
+var autoUpdateWarningSteps = []struct {
+	remaining time.Duration
+	wait      time.Duration
+}{
+	{5 * time.Minute, 4 * time.Minute},
+	{time.Minute, 50 * time.Second},
+	{10 * time.Second, 10 * time.Second},
+}
+
+func autoUpdateWarningMessage(remaining time.Duration) string {
+	return docker.FormatCountdownMessage(
+		"Server restarting for an update in {time}. Please wrap up and log off.", remaining)
+}
+
+// announceAutoUpdate warns players through the server console before an
+// automatic update restarts their server. Only Minecraft servers get the
+// countdown (they understand `say`); other games update as before. A console
+// failure never blocks the update.
+func (s *Service) announceAutoUpdate(ctx context.Context, srv *models.Server) {
+	if s.runtime == nil {
+		return
+	}
+	if srv.Game != "minecraft-java" && srv.Game != "minecraft-bedrock" {
+		return
+	}
+	running, err := s.runtime.ContainerRunning(ctx, srv)
+	if err != nil || !running {
+		return
+	}
+	for _, step := range autoUpdateWarningSteps {
+		if err := s.runtime.SendCommand(srv.ID, "say "+autoUpdateWarningMessage(step.remaining)); err != nil {
+			log.Printf("auto-update: could not announce restart on %s: %v", srv.Name, err)
+			return
+		}
+		if !s.waitForAnnouncement(ctx, step.wait) {
+			return
+		}
+	}
+	_ = s.runtime.SendCommand(srv.ID, "say Restarting now to apply the update. Back in about a minute!")
+	log.Printf("auto-update: announced restart to players on %s", srv.Name)
+}
+
+func (s *Service) waitForAnnouncement(ctx context.Context, wait time.Duration) bool {
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-s.stopCh:
+		return false
+	case <-timer.C:
+		return true
 	}
 }
 

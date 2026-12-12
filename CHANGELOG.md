@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Minecraft servers have a new Players tab with server stats (total joined,
+  online now, whitelisted, playtime, and deaths), a searchable joined-player
+  roster with OP/whitelist/ban badges, and whitelist management. Java reads
+  the full join history and per-player stats from the server files; Bedrock
+  shows the allowlist plus online players (with allowlist editing).
+  Automatic updates now announce a five-minute countdown in Minecraft chat
+  (at 5 minutes, 1 minute, and 10 seconds) before restarting a running
+  Minecraft server.
+
 - Minecraft Java servers gained a Pre-generate Chunks panel (Minecraft Tools
   tab) powered by Chunky: one-click install from Modrinth, world/shape/
   center/radius selection with chunk estimates, and start, pause, resume, and
