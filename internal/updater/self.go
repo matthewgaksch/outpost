@@ -245,6 +245,9 @@ func (s *Service) ApplySelfUpdate(ctx context.Context) (string, error) {
 }
 
 func (s *Service) fetchLatestRelease(ctx context.Context) (*githubRelease, int, error) {
+	if channel := os.Getenv("OUTPOST_CHANNEL"); channel != "" && config.DetectInstallMode() == "docker" {
+		return fetchChannel(ctx, channel)
+	}
 	url := fmt.Sprintf("%s/repos/%s/releases/latest", s.apiBase(), s.releaseRepo())
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {

@@ -23,7 +23,11 @@ func (d *DB) CountUsers() (int, error) {
 	return count, err
 }
 
-func (d *DB) CreateUser(u *models.User) error {
+var ErrAlreadySetup = errors.New("setup has already been completed")
+
+func (d *DB) CreateFirstUser(u *models.User) error { return d.insertUser(u, true) }
+func (d *DB) CreateUser(u *models.User) error      { return d.insertUser(u, false) }
+func (d *DB) insertUser(u *models.User, first bool) error {
 	now := time.Now().UTC()
 	u.CreatedAt = now
 	u.UpdatedAt = now
@@ -33,10 +37,22 @@ func (d *DB) CreateUser(u *models.User) error {
 	if u.TOTPRecoveryJSON == "" {
 		u.TOTPRecoveryJSON = "[]"
 	}
-	_, err := d.sql.Exec(
-		`INSERT INTO users (id, username, email, password_hash, role, token_version, totp_secret, totp_enabled, totp_recovery_json, totp_last_step, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+	query := `INSERT INTO users (id, username, email, password_hash, role, token_version, totp_secret, totp_enabled, totp_recovery_json, totp_last_step, created_at, updated_at) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?`
+	if first {
+		query += " WHERE NOT EXISTS (SELECT 1 FROM users)"
+	}
+	result, err := d.sql.Exec(query,
 		u.ID, u.Username, u.Email, u.PasswordHash, string(u.Role), u.TokenVersion, u.TOTPSecret, boolToInt(u.TOTPEnabled), u.TOTPRecoveryJSON, u.TOTPLastStep, u.CreatedAt, u.UpdatedAt,
 	)
+	if err == nil && first {
+		n, e := result.RowsAffected()
+		if e != nil {
+			return e
+		}
+		if n == 0 {
+			return ErrAlreadySetup
+		}
+	}
 	return err
 }
 

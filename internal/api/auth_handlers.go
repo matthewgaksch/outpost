@@ -13,12 +13,12 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/matthewgaksch/outpost/internal/auth"
 	"github.com/matthewgaksch/outpost/internal/backups"
 	"github.com/matthewgaksch/outpost/internal/config"
 	"github.com/matthewgaksch/outpost/internal/db"
 	"github.com/matthewgaksch/outpost/internal/models"
-	"github.com/google/uuid"
 	"golang.org/x/crypto/ssh"
 )
 
@@ -227,7 +227,11 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 		Role:         models.RoleAdmin,
 		TokenVersion: 1,
 	}
-	if err := s.db.CreateUser(u); err != nil {
+	if err := s.db.CreateFirstUser(u); err != nil {
+		if errors.Is(err, db.ErrAlreadySetup) {
+			writeError(w, http.StatusConflict, err.Error())
+			return
+		}
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}

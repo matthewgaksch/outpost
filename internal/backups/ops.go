@@ -14,10 +14,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/matthewgaksch/outpost/internal/db"
 	"github.com/matthewgaksch/outpost/internal/files"
 	"github.com/matthewgaksch/outpost/internal/models"
-	"github.com/google/uuid"
 )
 
 const maxRestoreBytes int64 = 64 << 30
@@ -386,6 +386,66 @@ func (m *Manager) restoreBody(ctx context.Context, srv *models.Server, backupID 
 	if m.runtime != nil {
 		work = m.runtime.DetachedContext()
 	}
+	serverDir := m.cfg.ServerDataDir(srv.ID)
+	// Recover an interrupted offline replacement even if the next archive is bad.
+	offline := m.runtime == nil
+	if !offline && m.runtime.GetStatus(srv.ID) == "offline" {
+		active, err := m.runtime.ContainerRunning(work, srv)
+		offline = err == nil && !active
+	}
+	if offline {
+		if err := files.RecoverServerDataDir(serverDir); err != nil {
+			return err
+		}
+	}
+	archiveToExtract, cleanup, err := m.materializeArchive(ctx, b)
+	if cleanup != nil {
+		defer cleanup()
+	}
+	if err != nil {
+		return err
+	}
+	st, err := os.Stat(archiveToExtract)
+	if err != nil {
+		return err
+	}
+	if st.Size() > maxRestoreBytes {
+		return fmt.Errorf("backup archive exceeds %d bytes", maxRestoreBytes)
+	}
+	if b.SHA256 != "" {
+		sum, err := hashFile(archiveToExtract)
+		if err != nil {
+			return err
+		}
+		if !strings.EqualFold(sum, b.SHA256) {
+			return fmt.Errorf("backup checksum mismatch")
+		}
+	}
+	if b.SizeBytes > 0 && st.Size() != b.SizeBytes {
+		return errors.New("backup archive size mismatch")
+	}
+	parent := filepath.Dir(serverDir)
+	if err := os.MkdirAll(parent, 0o755); err != nil {
+		return err
+	}
+	staging, err := os.MkdirTemp(parent, ".restore-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(staging)
+	if err := extractBackupArchive(archiveToExtract, staging, maxRestoreBytes); err != nil {
+		return err
+	}
+	if err := os.Chmod(staging, 0o755); err != nil {
+		return err
+	}
+	if err := m.cfg.SetContainerDataOwner(staging); err != nil {
+		return fmt.Errorf("set restored game data ownership: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// Only stop the live world once the replacement has passed every preflight check.
 	if m.runtime != nil {
 		running, rerr := m.runtime.ContainerRunning(work, srv)
 		if rerr != nil {
@@ -406,51 +466,8 @@ func (m *Manager) restoreBody(ctx context.Context, srv *models.Server, backupID 
 		}
 	}
 
-	serverDir := m.cfg.ServerDataDir(srv.ID)
 	if err := files.RecoverServerDataDir(serverDir); err != nil {
 		return err
-	}
-	archiveToExtract, cleanup, err := m.materializeArchive(ctx, b)
-	if cleanup != nil {
-		defer cleanup()
-	}
-	if err != nil {
-		return err
-	}
-	if b.SHA256 != "" {
-		sum, err := hashFile(archiveToExtract)
-		if err != nil {
-			return err
-		}
-		if !strings.EqualFold(sum, b.SHA256) {
-			return fmt.Errorf("backup checksum mismatch")
-		}
-	}
-	st, err := os.Stat(archiveToExtract)
-	if err != nil {
-		return err
-	}
-	if st.Size() > maxRestoreBytes {
-		return fmt.Errorf("backup archive exceeds %d bytes", maxRestoreBytes)
-	}
-
-	parent := filepath.Dir(serverDir)
-	if err := os.MkdirAll(parent, 0o755); err != nil {
-		return err
-	}
-	staging, err := os.MkdirTemp(parent, ".restore-")
-	if err != nil {
-		return err
-	}
-	defer os.RemoveAll(staging)
-	if err := extractBackupArchive(archiveToExtract, staging, maxRestoreBytes); err != nil {
-		return err
-	}
-	if err := os.Chmod(staging, 0o755); err != nil {
-		return err
-	}
-	if err := m.cfg.SetContainerDataOwner(staging); err != nil {
-		return fmt.Errorf("set restored game data ownership: %w", err)
 	}
 	return files.ReplaceServerDataDir(staging, serverDir, nil)
 }
@@ -699,11 +716,19 @@ func extractBackupArchive(archivePath, destDir string, maxBytes int64) error {
 		return err
 	}
 	defer gw.Close()
-	tr := tar.NewReader(gw)
+	// Include tar metadata in the decompression budget and validate the gzip trailer.
+	limited := &io.LimitedReader{R: gw, N: maxBytes + (256 << 20) + 1}
+	tr := tar.NewReader(limited)
 	var total int64
 	for {
 		hdr, err := tr.Next()
 		if errors.Is(err, io.EOF) {
+			if _, err := io.Copy(io.Discard, limited); err != nil {
+				return err
+			}
+			if limited.N == 0 {
+				return errors.New("backup exceeds decompression budget")
+			}
 			return nil
 		}
 		if err != nil {
@@ -728,7 +753,7 @@ func extractBackupArchive(archivePath, destDir string, maxBytes int64) error {
 		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 			return err
 		}
-		if total+hdr.Size > maxBytes {
+		if hdr.Size < 0 || hdr.Size > maxBytes-total {
 			return fmt.Errorf("backup extract exceeds %d bytes", maxBytes)
 		}
 		mode := archiveFileMode(hdr.FileInfo().Mode())

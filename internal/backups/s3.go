@@ -8,7 +8,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/xml"
-	"flag"
 	"fmt"
 	"io"
 	"net"
@@ -18,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"testing"
 	"time"
 
 	"github.com/matthewgaksch/outpost/internal/auth"
@@ -92,10 +92,27 @@ func newS3HTTPClient() *http.Client {
 				if err != nil {
 					return nil, err
 				}
-				if err := rejectS3Host(ctx, host); err != nil {
+				// Connect to the exact address that passed the policy check.
+				ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+				if err != nil {
 					return nil, err
 				}
-				return dialer.DialContext(ctx, network, net.JoinHostPort(host, port))
+				if len(ips) == 0 {
+					return nil, fmt.Errorf("S3 endpoint has no addresses")
+				}
+				for _, ip := range ips {
+					if err := rejectS3Host(ctx, ip.IP.String()); err != nil {
+						return nil, err
+					}
+				}
+				for _, ip := range ips {
+					var conn net.Conn
+					conn, err = dialer.DialContext(ctx, network, net.JoinHostPort(ip.IP.String(), port))
+					if err == nil {
+						return conn, nil
+					}
+				}
+				return nil, err
 			},
 			ResponseHeaderTimeout: 30 * time.Second,
 			TLSHandshakeTimeout:   10 * time.Second,
@@ -107,8 +124,8 @@ func newS3HTTPClient() *http.Client {
 	}
 }
 
-func s3TestsAllowPrivate() bool {
-	return flag.Lookup("test.v") != nil
+func s3TestsAllowPrivate(host string) bool {
+	return testing.Testing() && net.ParseIP(host).IsLoopback()
 }
 
 func validateS3Endpoint(ep string) error {
@@ -116,14 +133,17 @@ func validateS3Endpoint(ep string) error {
 	if err != nil || u.Hostname() == "" {
 		return fmt.Errorf("invalid S3 endpoint")
 	}
-	if u.Scheme != "http" && u.Scheme != "https" {
-		return fmt.Errorf("S3 endpoint must be http or https")
+	if u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return fmt.Errorf("S3 endpoint cannot contain credentials, query or fragment")
+	}
+	if u.Scheme != "https" && !(s3TestsAllowPrivate(u.Hostname()) && u.Scheme == "http") {
+		return fmt.Errorf("S3 endpoint must use https")
 	}
 	return rejectS3Host(context.Background(), u.Hostname())
 }
 
 func rejectS3Host(ctx context.Context, host string) error {
-	if s3TestsAllowPrivate() {
+	if s3TestsAllowPrivate(host) {
 		return nil
 	}
 	if ip := net.ParseIP(host); ip != nil {
@@ -340,7 +360,7 @@ func (o *oneShotReader) Read(p []byte) (int, error) { return o.r.Read(p) }
 
 func (c *S3Client) PutObject(ctx context.Context, key string, r io.ReadSeeker, size int64, sha256Hex string) error {
 	if size > s3MultipartThreshold {
-		return c.putMultipart(ctx, key, r, size)
+		return c.putMultipart(ctx, key, r, size, sha256Hex)
 	}
 	u, err := c.objectURL(key)
 	if err != nil {
@@ -510,7 +530,7 @@ type s3Part struct {
 	ETag   string
 }
 
-func (c *S3Client) putMultipart(ctx context.Context, key string, r io.ReadSeeker, size int64) error {
+func (c *S3Client) putMultipart(ctx context.Context, key string, r io.ReadSeeker, size int64, expected string) error {
 	if _, err := r.Seek(0, io.SeekStart); err != nil {
 		return err
 	}
@@ -518,21 +538,34 @@ func (c *S3Client) putMultipart(ctx context.Context, key string, r io.ReadSeeker
 	if err != nil {
 		return err
 	}
+	completed := false
+	defer func() {
+		if !completed {
+			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+			defer cancel()
+			_ = c.abortMultipart(cleanup, key, uploadID)
+		}
+	}()
+	h := sha256.New()
+	var total int64
 	var parts []s3Part
 	buf := make([]byte, s3PartSize)
 	for n := 1; ; n++ {
 		read, rerr := io.ReadFull(r, buf)
 		if rerr != nil && rerr != io.EOF && rerr != io.ErrUnexpectedEOF {
-			_ = c.abortMultipart(ctx, key, uploadID)
 			return rerr
 		}
 		if read == 0 {
 			break
 		}
+		total += int64(read)
+		if total > size {
+			return fmt.Errorf("S3 multipart source grew during upload")
+		}
+		h.Write(buf[:read])
 		sum := sha256.Sum256(buf[:read])
 		etag, perr := c.uploadPart(ctx, key, uploadID, n, buf[:read], hex.EncodeToString(sum[:]))
 		if perr != nil {
-			_ = c.abortMultipart(ctx, key, uploadID)
 			return perr
 		}
 		parts = append(parts, s3Part{Number: n, ETag: etag})
@@ -541,14 +574,15 @@ func (c *S3Client) putMultipart(ctx context.Context, key string, r io.ReadSeeker
 		}
 	}
 	if len(parts) == 0 {
-		_ = c.abortMultipart(ctx, key, uploadID)
 		return fmt.Errorf("empty multipart upload")
 	}
+	if total != size || (expected != "" && !strings.EqualFold(expected, hex.EncodeToString(h.Sum(nil)))) {
+		return fmt.Errorf("S3 multipart source changed during upload")
+	}
 	if err := c.completeMultipart(ctx, key, uploadID, parts); err != nil {
-		_ = c.abortMultipart(ctx, key, uploadID)
 		return err
 	}
-	_ = size
+	completed = true
 	return nil
 }
 
@@ -613,7 +647,7 @@ func (c *S3Client) uploadPart(ctx context.Context, key, uploadID string, number 
 	}
 	etag := resp.Header.Get("ETag")
 	if etag == "" {
-		etag = `"missing"`
+		return "", fmt.Errorf("S3 part response missing ETag")
 	}
 	return etag, nil
 }
@@ -652,6 +686,15 @@ func (c *S3Client) completeMultipart(ctx context.Context, key, uploadID string, 
 	if resp.StatusCode >= 300 {
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
 		return fmt.Errorf("S3 multipart complete failed (%d): %s", resp.StatusCode, strings.TrimSpace(string(msg)))
+	}
+	// S3 can report an embedded error after sending HTTP 200.
+	var result struct {
+		XMLName xml.Name `xml:"CompleteMultipartUploadResult"`
+		ETag    string   `xml:"ETag"`
+	}
+	bodyBytes, err := io.ReadAll(io.LimitReader(resp.Body, 65537))
+	if err != nil || len(bodyBytes) > 65536 || xml.Unmarshal(bodyBytes, &result) != nil || strings.TrimSpace(result.ETag) == "" {
+		return fmt.Errorf("S3 multipart completion did not confirm the object")
 	}
 	return nil
 }

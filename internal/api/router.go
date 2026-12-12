@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/matthewgaksch/outpost/internal/auth"
 	"github.com/matthewgaksch/outpost/internal/backups"
 	"github.com/matthewgaksch/outpost/internal/config"
@@ -23,7 +24,6 @@ import (
 	"github.com/matthewgaksch/outpost/internal/models"
 	"github.com/matthewgaksch/outpost/internal/scheduler"
 	"github.com/matthewgaksch/outpost/internal/updater"
-	"github.com/google/uuid"
 )
 
 type diskSizeEntry struct {
@@ -395,6 +395,11 @@ func securityHeadersMiddleware(next http.Handler) http.Handler {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("Referrer-Policy", "no-referrer")
+		w.Header().Set("Content-Security-Policy", "base-uri 'self'; object-src 'none'; frame-ancestors 'none'; form-action 'self'")
+		w.Header().Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+		if strings.HasPrefix(r.URL.Path, "/api/") {
+			w.Header().Set("Cache-Control", "no-store")
+		}
 		next.ServeHTTP(w, r)
 	})
 }
@@ -442,6 +447,13 @@ func (s *Server) csrfOriginMiddleware(next http.Handler) http.Handler {
 			}
 			c, err := r.Cookie(auth.SessionCookieName)
 			if err != nil || c.Value == "" {
+				// Reject cross-site browser submissions even before the first session exists.
+				if r.URL.Path == "/api/auth/setup" || r.URL.Path == "/api/auth/login" {
+					if origin := r.Header.Get("Origin"); (origin != "" && !originMatchesRequest(s.cfg, r, origin)) || r.Header.Get("Sec-Fetch-Site") == "cross-site" {
+						writeError(w, http.StatusForbidden, "cross-origin request blocked")
+						return
+					}
+				}
 				break
 			}
 			origin := strings.TrimSpace(r.Header.Get("Origin"))

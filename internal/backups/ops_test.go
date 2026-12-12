@@ -35,6 +35,7 @@ type scriptedRuntime struct {
 	commands         []string
 	lines            []string
 	resumeErr        error
+	stops            int
 	containerRunning bool
 	locked           bool
 }
@@ -119,7 +120,7 @@ func (s *scriptedRuntime) ContainerRunning(context.Context, *models.Server) (boo
 	return s.containerRunning, nil
 }
 
-func (s *scriptedRuntime) StopLocked(context.Context, *models.Server) error { return nil }
+func (s *scriptedRuntime) StopLocked(context.Context, *models.Server) error { s.stops++; return nil }
 
 func (s *scriptedRuntime) holdDuring(t *testing.T, path string) {
 	t.Helper()
