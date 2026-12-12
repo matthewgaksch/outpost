@@ -222,6 +222,32 @@ export interface CrossplayPluginStatus {
   update_available: boolean;
 }
 
+export interface PlayerOverviewEntry {
+  name: string;
+  uuid?: string;
+  xuid?: string;
+  online: boolean;
+  whitelisted: boolean;
+  op: boolean;
+  banned: boolean;
+  playtime_seconds?: number;
+  deaths?: number;
+  sessions?: number;
+  last_seen?: string;
+}
+
+export interface PlayersOverview {
+  game: string;
+  history_available: boolean;
+  whitelist_enabled: boolean;
+  whitelist: PlayerOverviewEntry[];
+  players: PlayerOverviewEntry[];
+  online_now: string[];
+  total_joined: number;
+  total_playtime_seconds: number;
+  total_deaths: number;
+}
+
 export interface PregenTask {
   state: string;
   world: string;

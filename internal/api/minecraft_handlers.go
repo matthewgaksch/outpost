@@ -194,15 +194,18 @@ func (s *Server) handleGetMinecraftPlayers(w http.ResponseWriter, r *http.Reques
 	writeJSON(w, http.StatusOK, buildMinecraftPlayersPayload(s.cfg.ServerDataDir(srv.ID)))
 }
 
+var validBedrockGamertag = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_ ]{0,31}$`)
+
 func (s *Server) handleMinecraftPlayerAction(w http.ResponseWriter, r *http.Request) {
 	u, srv, ok := s.loadServerWithPerm(w, r, "")
 	if !ok {
 		return
 	}
-	if srv.Game != "minecraft-java" {
-		writeError(w, http.StatusBadRequest, "player actions are only supported for Minecraft Java servers")
+	if srv.Game != "minecraft-java" && srv.Game != "minecraft-bedrock" {
+		writeError(w, http.StatusBadRequest, "player actions are only supported for Minecraft servers")
 		return
 	}
+	bedrock := srv.Game == "minecraft-bedrock"
 
 	var req struct {
 		Action  string `json:"action"` // whitelist_toggle | whitelist_add | whitelist_remove | op_add | op_remove | ban_add | ban_remove | kick
@@ -247,9 +250,19 @@ func (s *Server) handleMinecraftPlayerAction(w http.ResponseWriter, r *http.Requ
 	}
 
 	player := strings.TrimSpace(req.Player)
-	if req.Action != "whitelist_toggle" && !validMCUsername.MatchString(player) {
-		writeError(w, http.StatusBadRequest, "player name must be 1-16 alphanumeric or underscore characters")
+	if bedrock && (req.Action == "op_add" || req.Action == "op_remove" || req.Action == "ban_add" || req.Action == "ban_remove") {
+		writeError(w, http.StatusBadRequest, "operator and ban management is not available for Bedrock servers in Outpost yet")
 		return
+	}
+	if req.Action != "whitelist_toggle" {
+		if bedrock && !validBedrockGamertag.MatchString(player) {
+			writeError(w, http.StatusBadRequest, "player name must be 1-32 letters, numbers, underscores, or spaces")
+			return
+		}
+		if !bedrock && !validMCUsername.MatchString(player) {
+			writeError(w, http.StatusBadRequest, "player name must be 1-16 alphanumeric or underscore characters")
+			return
+		}
 	}
 
 	reason := strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(req.Reason, "\r", ""), "\n", " "))
@@ -267,6 +280,46 @@ func (s *Server) handleMinecraftPlayerAction(w http.ResponseWriter, r *http.Requ
 
 	if running {
 		var cmd string
+		if bedrock {
+			quoted := player
+			if strings.Contains(player, " ") {
+				quoted = `"` + player + `"`
+			}
+			switch req.Action {
+			case "whitelist_toggle":
+				cmd = "allowlist off"
+				if req.Enabled {
+					cmd = "allowlist on"
+				}
+				val := "false"
+				if req.Enabled {
+					val = "true"
+				}
+				if propsPath != "" {
+					_ = games.WriteKeyValueFile(propsPath, map[string]string{"allow-list": val}, "Minecraft server properties - managed by Gaksch Outpost")
+				}
+			case "whitelist_add":
+				cmd = "allowlist add " + quoted
+			case "whitelist_remove":
+				cmd = "allowlist remove " + quoted
+			case "kick":
+				cmd = "kick " + quoted
+				if reason != "" {
+					cmd += " " + reason
+				}
+			default:
+				writeError(w, http.StatusBadRequest, "invalid bedrock player action")
+				return
+			}
+			if err := s.runtime.SendCommand(srv.ID, cmd); err != nil {
+				writeError(w, http.StatusConflict, "failed to send command: "+err.Error())
+				return
+			}
+			time.Sleep(250 * time.Millisecond)
+			s.recordAudit(u, srv.ID, "server.mc_player", cmd)
+			writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+			return
+		}
 		switch req.Action {
 		case "whitelist_toggle":
 			if req.Enabled {
@@ -320,6 +373,53 @@ func (s *Server) handleMinecraftPlayerAction(w http.ResponseWriter, r *http.Requ
 	}
 
 	// Offline edits modify the JSON files / server.properties directly
+	if bedrock {
+		switch req.Action {
+		case "whitelist_toggle":
+			val := "false"
+			if req.Enabled {
+				val = "true"
+			}
+			if err := games.WriteKeyValueFile(propsPath, map[string]string{"allow-list": val}, "Minecraft server properties - managed by Gaksch Outpost"); err != nil {
+				writeError(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+		case "whitelist_add":
+			list := readJSONSlice[bedrockAllowlistEntry](dataDir, "allowlist.json")
+			found := false
+			for _, entry := range list {
+				if strings.EqualFold(entry.Name, player) {
+					found = true
+				}
+			}
+			if !found {
+				list = append(list, bedrockAllowlistEntry{Name: player})
+			}
+			if err := writeJSONSlice(dataDir, "allowlist.json", list); err != nil {
+				writeError(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+		case "whitelist_remove":
+			list := readJSONSlice[bedrockAllowlistEntry](dataDir, "allowlist.json")
+			out := list[:0]
+			for _, entry := range list {
+				if !strings.EqualFold(entry.Name, player) {
+					out = append(out, entry)
+				}
+			}
+			if err := writeJSONSlice(dataDir, "allowlist.json", out); err != nil {
+				writeError(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+		default:
+			writeError(w, http.StatusBadRequest, "invalid bedrock player action")
+			return
+		}
+		s.invalidateDiskCache(srv.ID)
+		s.recordAudit(u, srv.ID, "server.mc_player", req.Action+" "+player)
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+		return
+	}
 	switch req.Action {
 	case "whitelist_toggle":
 		val := "false"

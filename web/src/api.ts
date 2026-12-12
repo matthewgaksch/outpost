@@ -9,6 +9,7 @@ import type {
   InstalledModrinthItem,
   CrossplayPluginStatus,
   CrossplayPreview,
+  PlayersOverview,
   PregenStatus,
   InstalledModrinthResponse,
   MinecraftPlayersData,
@@ -271,6 +272,7 @@ export const api = {
     });
   },
   deleteServerIcon: (id: string) => request<{ ok: boolean }>(`/api/servers/${id}/icon`, { method: 'DELETE' }),
+  getPlayersOverview: (id: string) => request<PlayersOverview>(`/api/servers/${id}/players`),
   getMinecraftPlayers: (id: string) => request<MinecraftPlayersData>(`/api/servers/${id}/minecraft/players`),
   minecraftPlayerAction: (
     id: string,

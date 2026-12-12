@@ -153,6 +153,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("DELETE /api/servers/{id}/icon", s.requireAuth(s.handleDeleteServerIcon))
 	s.mux.HandleFunc("GET /api/servers/{id}/minecraft/players", s.requireAuth(s.handleGetMinecraftPlayers))
 	s.mux.HandleFunc("POST /api/servers/{id}/minecraft/players", s.requireAuth(s.handleMinecraftPlayerAction))
+	s.mux.HandleFunc("GET /api/servers/{id}/players", s.requireAuth(s.handleGetPlayersOverview))
 	s.mux.HandleFunc("GET /api/servers/{id}/pregen", s.requireAuth(s.handleGetPregen))
 	s.mux.HandleFunc("POST /api/servers/{id}/pregen/start", s.requireAuth(s.handleStartPregen))
 	s.mux.HandleFunc("POST /api/servers/{id}/pregen/control", s.requireAuth(s.handleControlPregen))

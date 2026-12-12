@@ -7,13 +7,14 @@ import { ConsoleTab } from '../components/tabs/ConsoleTab';
 import { FilesTab } from '../components/tabs/FilesTab';
 import { ConfigTab, SoftwareTab } from '../components/tabs/ConfigAndSoftwareTabs';
 import { MinecraftToolsTab } from '../components/tabs/MinecraftToolsTab';
+import { PlayersTab } from '../components/tabs/PlayersTab';
 import { PluginsModsTab } from '../components/tabs/PluginsModsTab';
 import { PublicPageTab } from '../components/tabs/PublicPageTab';
 import { BackupsTab, SchedulesTab } from '../components/tabs/BackupsAndSchedulesTabs';
 import { AccessTab, ActivityTab, ServerSettingsTab } from '../components/tabs/AccessAndSettingsTabs';
 import { Activity, Archive, ArrowLeft, CalendarClock, FolderOpen, Globe, Layers, Package, Settings, Sliders, Terminal, Users, Wrench } from 'lucide-react';
 
-type TabID = 'console' | 'files' | 'config' | 'plugins' | 'tools' | 'public' | 'software' | 'backups' | 'schedules' | 'access' | 'activity' | 'settings';
+type TabID = 'console' | 'files' | 'config' | 'plugins' | 'tools' | 'players' | 'public' | 'software' | 'backups' | 'schedules' | 'access' | 'activity' | 'settings';
 
 function allowedTabIds(server: Server): TabID[] {
   const perms = server.permissions || [];
@@ -23,6 +24,7 @@ function allowedTabIds(server: Server): TabID[] {
     { id: 'config', ok: perms.includes('files.read') },
     { id: 'plugins', ok: server.game === 'minecraft-java' && perms.includes('files.read') },
     { id: 'tools', ok: (server.game === 'minecraft-java' || server.game === 'minecraft-bedrock') && perms.includes('files.read') },
+    { id: 'players', ok: (server.game === 'minecraft-java' || server.game === 'minecraft-bedrock') && perms.includes('files.read') },
     { id: 'public', ok: perms.includes('settings') },
     { id: 'software', ok: perms.includes('settings') },
     { id: 'backups', ok: perms.includes('backups') },
@@ -231,6 +233,12 @@ export function ServerDetailPage({
       icon: <Wrench className="w-3.5 h-3.5" />,
       visible: (server.game === 'minecraft-java' || server.game === 'minecraft-bedrock') && perms.includes('files.read'),
     },
+    {
+      id: 'players',
+      label: 'Players',
+      icon: <Users className="w-3.5 h-3.5" />,
+      visible: (server.game === 'minecraft-java' || server.game === 'minecraft-bedrock') && perms.includes('files.read'),
+    },
     { id: 'public', label: 'Public Page', icon: <Globe className="w-3.5 h-3.5" />, visible: perms.includes('settings') },
     { id: 'software', label: 'Software', icon: <Layers className="w-3.5 h-3.5" />, visible: perms.includes('settings') },
     { id: 'backups', label: 'Backups', icon: <Archive className="w-3.5 h-3.5" />, visible: perms.includes('backups') },
@@ -372,6 +380,7 @@ export function ServerDetailPage({
         />
       )}
       {activeTab === 'tools' && <MinecraftToolsTab server={server} notify={notify} />}
+      {activeTab === 'players' && <PlayersTab server={server} notify={notify} />}
       {activeTab === 'public' && <PublicPageTab server={server} notify={notify} />}
       {activeTab === 'software' && <SoftwareTab server={server} gameMeta={gameMeta} onUpdated={setServer} />}
       {activeTab === 'backups' && <BackupsTab server={server} notify={notify} />}
