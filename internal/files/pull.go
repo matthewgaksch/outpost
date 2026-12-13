@@ -4,12 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"mime"
 	"net"
 	"net/http"
 	"net/url"
-	"os"
 	"path"
 	"path/filepath"
 	"strings"
@@ -157,46 +155,10 @@ func PullFromURL(ctx context.Context, rootDir, relDir, rawURL, filename string) 
 		return "", 0, errors.New("invalid destination filename")
 	}
 
-	destRel := filepath.ToSlash(filepath.Join(relDir, name))
-	target, err := SafeJoin(rootDir, destRel)
+	destRel := path.Join(CleanRel(relDir), name)
+	n, err := WriteStream(rootDir, destRel, resp.Body, MaxPullBytes, nil)
 	if err != nil {
 		return "", 0, err
 	}
-	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-		return "", 0, err
-	}
-
-	if fi, lerr := os.Lstat(target); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
-		return "", 0, errors.New("refusing to replace a symlink")
-	}
-	out, err := os.CreateTemp(filepath.Dir(target), ".pull-*")
-	if err != nil {
-		return "", 0, err
-	}
-	tmpPath := out.Name()
-	n, copyErr := io.Copy(out, io.LimitReader(resp.Body, MaxPullBytes+1))
-	syncErr := out.Sync()
-	closeErr := out.Close()
-	if copyErr != nil || syncErr != nil || closeErr != nil || n > MaxPullBytes {
-		_ = os.Remove(tmpPath)
-		if n > MaxPullBytes {
-			return "", 0, ErrFileTooBig
-		}
-		if copyErr != nil {
-			return "", 0, copyErr
-		}
-		if syncErr != nil {
-			return "", 0, syncErr
-		}
-		return "", 0, closeErr
-	}
-	if fi, lerr := os.Lstat(target); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
-		_ = os.Remove(tmpPath)
-		return "", 0, errors.New("refusing to replace a symlink")
-	}
-	if err := os.Rename(tmpPath, target); err != nil {
-		_ = os.Remove(tmpPath)
-		return "", 0, err
-	}
-	return destRel, n, nil
+	return "/" + destRel, n, nil
 }

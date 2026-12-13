@@ -155,13 +155,13 @@ OUTPOST_LISTEN=127.0.0.1:8080 OUTPOST_SFTP_LISTEN=127.0.0.1:2022 ./bin/outpost
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `OUTPOST_LISTEN` | `:8080` | HTTP web UI & API listen address |
+| `OUTPOST_LISTEN` | `127.0.0.1:8080` | HTTP web UI & API listen address. Loopback only by default; set `:8080` to listen on all interfaces. |
 | `OUTPOST_DATA_DIR` | `./data` | Server files, backups, SQLite DB, host keys |
 | `OUTPOST_HOST_DATA_DIR` | `$OUTPOST_DATA_DIR` | Host path when running Outpost inside Docker |
 | `OUTPOST_DATA_VOLUME` | `""` | Docker volume mounted at the panel's data directory. With this set, game containers mount their own server subdirectory (Docker Engine 26+) |
 | `OUTPOST_DOCKER_HOST` | auto-detected | Docker socket (`unix:///var/run/docker.sock`) or TCP URL |
 | `OUTPOST_SFTP_ENABLED` | `true` | Enable built-in SFTP server |
-| `OUTPOST_SFTP_LISTEN` | `:2022` | SFTP listen address |
+| `OUTPOST_SFTP_LISTEN` | `127.0.0.1:2022` | SFTP listen address. Loopback only by default; set `:2022` to listen on all interfaces. |
 | `OUTPOST_PUBLIC_HOST` | request host | Public IP/domain shown in connection addresses |
 | `OUTPOST_TRUSTED_PROXIES` | `""` | Comma-separated proxy IPs/CIDRs (e.g. `127.0.0.1,172.16.0.0/12`) |
 | `OUTPOST_CONTAINER_UID` | auto (Linux non-root) | UID passed to game server containers |

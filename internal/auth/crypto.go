@@ -3,6 +3,7 @@ package auth
 import (
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
@@ -11,23 +12,39 @@ import (
 	"strings"
 )
 
-const encPrefix = "enc:v1:"
+const (
+	encPrefixV1 = "enc:v1:"
+	encPrefixV2 = "enc:v2:"
+)
 
-func deriveSecretKey(secret []byte) []byte {
+// v1 keys were SHA-256 of the panel secret, which also signs session tokens.
+func deriveSecretKeyV1(secret []byte) []byte {
 	sum := sha256.Sum256(secret)
 	return sum[:]
 }
 
-// EncryptSecret encrypts plaintext with AES-256-GCM derived from key.
+// v2 keys are derived with a purpose label, so the encryption key is
+// independent of every other use of the panel secret.
+func deriveSecretKeyV2(secret []byte) []byte {
+	mac := hmac.New(sha256.New, secret)
+	mac.Write([]byte("gaksch-outpost/secret-encryption/v2"))
+	return mac.Sum(nil)
+}
+
+func newGCM(key []byte) (cipher.AEAD, error) {
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, err
+	}
+	return cipher.NewGCM(block)
+}
+
+// EncryptSecret encrypts plaintext with AES-256-GCM under a key derived from key.
 func EncryptSecret(key []byte, plaintext string) (string, error) {
 	if plaintext == "" || len(key) == 0 {
 		return plaintext, nil
 	}
-	block, err := aes.NewCipher(deriveSecretKey(key))
-	if err != nil {
-		return "", err
-	}
-	gcm, err := cipher.NewGCM(block)
+	gcm, err := newGCM(deriveSecretKeyV2(key))
 	if err != nil {
 		return "", err
 	}
@@ -36,26 +53,32 @@ func EncryptSecret(key []byte, plaintext string) (string, error) {
 		return "", err
 	}
 	sealed := gcm.Seal(nonce, nonce, []byte(plaintext), nil)
-	return encPrefix + base64.StdEncoding.EncodeToString(sealed), nil
+	return encPrefixV2 + base64.StdEncoding.EncodeToString(sealed), nil
 }
 
-// DecryptSecret decrypts values encrypted by EncryptSecret, passing through legacy plaintext.
+// DecryptSecret decrypts values encrypted by EncryptSecret (v2) or by earlier
+// versions (v1), passing through legacy plaintext.
 func DecryptSecret(key []byte, stored string) (string, error) {
-	if !strings.HasPrefix(stored, encPrefix) {
+	var derived []byte
+	var payload string
+	switch {
+	case strings.HasPrefix(stored, encPrefixV2):
+		payload = strings.TrimPrefix(stored, encPrefixV2)
+		derived = deriveSecretKeyV2(key)
+	case strings.HasPrefix(stored, encPrefixV1):
+		payload = strings.TrimPrefix(stored, encPrefixV1)
+		derived = deriveSecretKeyV1(key)
+	default:
 		return stored, nil
 	}
 	if len(key) == 0 {
 		return "", errors.New("encryption key unavailable")
 	}
-	raw, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(stored, encPrefix))
+	raw, err := base64.StdEncoding.DecodeString(payload)
 	if err != nil {
 		return "", err
 	}
-	block, err := aes.NewCipher(deriveSecretKey(key))
-	if err != nil {
-		return "", err
-	}
-	gcm, err := cipher.NewGCM(block)
+	gcm, err := newGCM(derived)
 	if err != nil {
 		return "", err
 	}

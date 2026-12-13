@@ -9,6 +9,7 @@ import (
 
 	"github.com/matthewgaksch/outpost/internal/models"
 	"github.com/golang-jwt/jwt/v5"
+	"github.com/google/uuid"
 	"golang.org/x/crypto/bcrypt"
 )
 
@@ -52,6 +53,7 @@ func GenerateToken(secret []byte, user *models.User) (string, error) {
 		Role:         user.Role,
 		TokenVersion: tv,
 		RegisteredClaims: jwt.RegisteredClaims{
+			ID:        uuid.NewString(),
 			Subject:   user.ID,
 			IssuedAt:  jwt.NewNumericDate(now),
 			ExpiresAt: jwt.NewNumericDate(now.Add(TokenTTL)),

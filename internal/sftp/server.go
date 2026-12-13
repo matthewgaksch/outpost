@@ -11,7 +11,9 @@ import (
 	"log"
 	"net"
 	"os"
+	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -198,6 +200,7 @@ func authorizeSFTPKey(database *db.DB, limiter *auth.RateLimiter, c ssh.ConnMeta
 		limiter.RecordFailure(acctKey)
 		return nil, err
 	}
+	perms.Extensions["key_fp"] = ssh.FingerprintSHA256(key)
 	limiter.Reset(acctKey)
 	return perms, nil
 }
@@ -218,7 +221,83 @@ func finishSFTPAuth(database *db.DB, u *models.User, c ssh.ConnMetadata) (*ssh.P
 	if auth.HasPermission(database, u, gs, auth.PermFilesWrite) {
 		canWrite = "1"
 	}
-	return &ssh.Permissions{Extensions: map[string]string{"server_id": gs.ID, "can_write": canWrite}}, nil
+	tv := u.TokenVersion
+	if tv <= 0 {
+		tv = 1
+	}
+	return &ssh.Permissions{Extensions: map[string]string{
+		"server_id":     gs.ID,
+		"can_write":     canWrite,
+		"user_id":       u.ID,
+		"token_version": strconv.Itoa(tv),
+	}}, nil
+}
+
+// sftpRecheckInterval is how often an open SFTP connection re-checks the
+// access it was granted at login.
+var sftpRecheckInterval = 30 * time.Second
+
+// SessionStillAllowed reports whether an SFTP login described by the
+// connection's permission extensions would still be granted the same access:
+// the user exists with the same password/session version, keeps SFTP and file
+// permissions on the server (write access included, if granted), and still has
+// the SSH key used to log in.
+func SessionStillAllowed(database *db.DB, ext map[string]string) bool {
+	u, err := database.GetUserByID(ext["user_id"])
+	if err != nil || u == nil {
+		return false
+	}
+	tv := u.TokenVersion
+	if tv <= 0 {
+		tv = 1
+	}
+	if strconv.Itoa(tv) != ext["token_version"] {
+		return false
+	}
+	gs, err := database.GetServer(ext["server_id"])
+	if err != nil {
+		return false
+	}
+	if !auth.HasPermission(database, u, gs, auth.PermSFTP) || !auth.HasPermission(database, u, gs, auth.PermFilesRead) {
+		return false
+	}
+	if ext["can_write"] == "1" && !auth.HasPermission(database, u, gs, auth.PermFilesWrite) {
+		return false
+	}
+	if fp := ext["key_fp"]; fp != "" {
+		keys, err := database.ListSSHKeys(u.ID)
+		if err != nil {
+			return false
+		}
+		found := false
+		for _, k := range keys {
+			if k.Fingerprint == fp {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
+}
+
+// watchAccess closes conn once its login no longer grants the same access.
+func (s *Server) watchAccess(conn *ssh.ServerConn, stop <-chan struct{}) {
+	t := time.NewTicker(sftpRecheckInterval)
+	defer t.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-t.C:
+			if !SessionStillAllowed(s.db, conn.Permissions.Extensions) {
+				_ = conn.Close()
+				return
+			}
+		}
+	}
 }
 
 // ParseSFTPLogin parses "username.shortid" (splitting on the last dot so usernames with dots work).
@@ -310,6 +389,9 @@ func (s *Server) handleConn(netConn net.Conn) {
 		return
 	}
 	go ssh.DiscardRequests(reqs)
+	stopWatch := make(chan struct{})
+	defer close(stopWatch)
+	go s.watchAccess(sconn, stopWatch)
 
 	serverID := sconn.Permissions.Extensions["server_id"]
 	canWrite := sconn.Permissions.Extensions["can_write"] == "1"
@@ -375,24 +457,37 @@ type chrootFS struct {
 	canWrite bool
 }
 
-func (c *chrootFS) Fileread(r *sftp.Request) (io.ReaderAt, error) {
-	p, err := files.SafeJoin(c.rootDir, r.Filepath)
+// withRoot runs fn against the server directory through os.Root, so paths and
+// symlinks cannot leave it even if the game container changes them mid-call.
+func (c *chrootFS) withRoot(fn func(root *os.Root, rel string) error, name string) error {
+	root, err := files.OpenRoot(c.rootDir)
 	if err != nil {
-		return nil, sftp.ErrSSHFxPermissionDenied
+		return err
 	}
-	return os.Open(p)
+	defer root.Close()
+	return mapRootErr(fn(root, files.CleanRel(name)))
+}
+
+func mapRootErr(err error) error {
+	if err != nil && strings.Contains(err.Error(), "path escapes from parent") {
+		return sftp.ErrSSHFxPermissionDenied
+	}
+	return err
+}
+
+func (c *chrootFS) Fileread(r *sftp.Request) (io.ReaderAt, error) {
+	var f *os.File
+	err := c.withRoot(func(root *os.Root, rel string) error {
+		var oerr error
+		f, oerr = root.Open(rel)
+		return oerr
+	}, r.Filepath)
+	return f, err
 }
 
 func (c *chrootFS) Filewrite(r *sftp.Request) (io.WriterAt, error) {
 	if !c.canWrite {
 		return nil, sftp.ErrSSHFxPermissionDenied
-	}
-	p, err := files.SafeJoin(c.rootDir, r.Filepath)
-	if err != nil {
-		return nil, sftp.ErrSSHFxPermissionDenied
-	}
-	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-		return nil, err
 	}
 	pflags := r.Pflags()
 	flags := os.O_WRONLY
@@ -410,72 +505,65 @@ func (c *chrootFS) Filewrite(r *sftp.Request) (io.WriterAt, error) {
 	if pflags.Excl {
 		flags |= os.O_EXCL
 	}
-	return os.OpenFile(p, flags, 0o644)
+	var f *os.File
+	err := c.withRoot(func(root *os.Root, rel string) error {
+		if rel == "." {
+			return sftp.ErrSSHFxPermissionDenied
+		}
+		if parent := path.Dir(rel); parent != "." {
+			if err := root.MkdirAll(parent, 0o755); err != nil {
+				return err
+			}
+		}
+		var oerr error
+		f, oerr = root.OpenFile(rel, flags, 0o644)
+		return oerr
+	}, r.Filepath)
+	return f, err
 }
 
 func (c *chrootFS) Filecmd(r *sftp.Request) error {
 	if !c.canWrite && r.Method != "Stat" && r.Method != "Lstat" {
 		return sftp.ErrSSHFxPermissionDenied
 	}
-	p, err := files.SafeJoin(c.rootDir, r.Filepath)
-	if err != nil {
-		return sftp.ErrSSHFxPermissionDenied
-	}
-	root, _ := files.SafeJoin(c.rootDir, "")
-
-	switch r.Method {
-	case "Setstat":
-		return nil
-	case "Rename":
-		target, err := files.SafeJoin(c.rootDir, r.Target)
-		if err != nil {
-			return sftp.ErrSSHFxPermissionDenied
+	return c.withRoot(func(root *os.Root, rel string) error {
+		switch r.Method {
+		case "Setstat":
+			return nil
+		case "Rename":
+			target := files.CleanRel(r.Target)
+			if rel == "." || target == "." {
+				return sftp.ErrSSHFxPermissionDenied
+			}
+			return root.Rename(rel, target)
+		case "Remove", "Rmdir":
+			if rel == "." {
+				return sftp.ErrSSHFxPermissionDenied
+			}
+			return root.Remove(rel)
+		case "Mkdir":
+			if rel == "." {
+				return nil
+			}
+			return root.MkdirAll(rel, 0o755)
+		default:
+			return sftp.ErrSSHFxOpUnsupported
 		}
-		if p == root || target == root {
-			return sftp.ErrSSHFxPermissionDenied
-		}
-		return os.Rename(p, target)
-	case "Remove":
-		if p == root {
-			return sftp.ErrSSHFxPermissionDenied
-		}
-		return os.Remove(p)
-	case "Rmdir":
-		if p == root {
-			return sftp.ErrSSHFxPermissionDenied
-		}
-		return os.Remove(p)
-	case "Mkdir":
-		return os.MkdirAll(p, 0o755)
-	case "Symlink":
-		return sftp.ErrSSHFxOpUnsupported
-	default:
-		return sftp.ErrSSHFxOpUnsupported
-	}
+	}, r.Filepath)
 }
 
 func (c *chrootFS) Filelist(r *sftp.Request) (sftp.ListerAt, error) {
-	p, err := files.SafeJoin(c.rootDir, r.Filepath)
-	if err != nil {
-		return nil, sftp.ErrSSHFxPermissionDenied
-	}
 	switch r.Method {
 	case "List":
-		entries, err := os.ReadDir(p)
+		infos, err := files.ReadDir(c.rootDir, r.Filepath)
 		if err != nil {
-			return nil, err
-		}
-		infos := make([]os.FileInfo, 0, len(entries))
-		for _, e := range entries {
-			if info, err := e.Info(); err == nil {
-				infos = append(infos, info)
-			}
+			return nil, mapRootErr(err)
 		}
 		return listerAt(infos), nil
 	case "Stat", "Lstat":
-		info, err := os.Stat(p)
+		info, err := files.Stat(c.rootDir, r.Filepath)
 		if err != nil {
-			return nil, err
+			return nil, mapRootErr(err)
 		}
 		return listerAt{info}, nil
 	default:

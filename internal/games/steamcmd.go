@@ -219,7 +219,7 @@ func (d *SteamCMDDriver) Prepare(_ context.Context, srv *models.Server, dataDir,
 	}
 	installedVariant := steamInstalledVariant(srv.InstalledBuild, d.def.appID)
 	if srv.InstalledBuild == "" || installedVariant != variant {
-		_ = os.WriteFile(filepath.Join(dataDir, SteamForceUpdateSentinel), []byte("1"), 0o644)
+		_ = WriteSteamForceUpdateSentinel(dataDir)
 	}
 
 	updateOnStart := "0"
@@ -362,9 +362,8 @@ func writePalworldSettings(dataDir string, srv *models.Server) error {
 	if rcon > 0 {
 		enabled = "True"
 	}
-	dir := filepath.Join(dataDir, "Pal", "Saved", "Config", "LinuxServer")
-	path := filepath.Join(dir, "PalWorldSettings.ini")
-	if b, err := os.ReadFile(path); err == nil && strings.Contains(string(b), "OptionSettings=(") {
+	const settingsRel = "Pal/Saved/Config/LinuxServer/PalWorldSettings.ini"
+	if b, err := readFileInRoot(dataDir, settingsRel, 4<<20); err == nil && strings.Contains(string(b), "OptionSettings=(") {
 		text := string(b)
 		repl := map[string]string{
 			"PublicPort":  strconv.Itoa(srv.Port),
@@ -386,10 +385,17 @@ func writePalworldSettings(dataDir string, srv *models.Server) error {
 			}
 			text = strings.Replace(text, "OptionSettings=(", "OptionSettings=("+insert[1:]+",", 1)
 		}
-		return atomicWriteFile(path, []byte(text), 0o644)
+		return writeFileInRoot(dataDir, settingsRel, []byte(text), 0o644)
 	}
 	body := fmt.Sprintf("[/Script/Pal.PalGameWorldSettings]\nOptionSettings=(PublicPort=%d,RCONEnabled=%s,RCONPort=%d)\n", srv.Port, enabled, rcon)
-	return atomicWriteFile(path, []byte(body), 0o644)
+	return writeFileInRoot(dataDir, settingsRel, []byte(body), 0o644)
+}
+
+// WriteSteamForceUpdateSentinel asks the next SteamCMD start to validate the
+// install. It writes through os.Root so a symlink in the server directory
+// cannot redirect the write to a panel file.
+func WriteSteamForceUpdateSentinel(dataDir string) error {
+	return writeFileInRoot(dataDir, SteamForceUpdateSentinel, []byte("1"), 0o644)
 }
 
 func (d *SteamCMDDriver) StopCommand() string { return d.def.stopCmd }

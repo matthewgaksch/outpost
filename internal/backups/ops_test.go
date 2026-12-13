@@ -387,7 +387,7 @@ func TestCancelledArchiveStillResumes(t *testing.T) {
 	}
 }
 
-func TestSymlinkFailsBackup(t *testing.T) {
+func TestSymlinkSkippedAndNotedInBackup(t *testing.T) {
 	dataDir := t.TempDir()
 	cfg := &config.Config{DataDir: dataDir, HostDataDir: dataDir}
 	database, err := db.OpenPath(filepath.Join(dataDir, "test.db"))
@@ -412,12 +412,48 @@ func TestSymlinkFailsBackup(t *testing.T) {
 		t.Fatal(err)
 	}
 	mgr := NewManager(cfg, database, nil)
-	_, err = mgr.Create(context.Background(), srv, "links", "")
-	if err == nil || !strings.Contains(err.Error(), "linked.wld") {
-		t.Fatalf("expected symlink path in the error, got %v", err)
+	b, err := mgr.Create(context.Background(), srv, "links", "")
+	if err != nil {
+		t.Fatalf("a symlink must not fail the backup: %v", err)
 	}
-	if st := backupStatus(t, database, srv.ID); st == "ready" {
-		t.Fatal("symlink backup marked ready")
+	if st := backupStatus(t, database, srv.ID); st != "ready" {
+		t.Fatalf("backup status = %q, want ready", st)
+	}
+	stored, err := database.GetBackup(b.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(stored.Notes, "linked.wld") {
+		t.Fatalf("skipped symlink not recorded in notes: %q", stored.Notes)
+	}
+	af, err := os.Open(stored.FilePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer af.Close()
+	gr, err := gzip.NewReader(af)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr := tar.NewReader(gr)
+	sawWorld := false
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if hdr.Name == "linked.wld" {
+			t.Fatal("symlink was archived")
+		}
+		if hdr.Name == "world.wld" {
+			sawWorld = true
+		}
+	}
+	if !sawWorld {
+		t.Fatal("regular file missing from backup")
 	}
 }
 

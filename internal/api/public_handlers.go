@@ -459,8 +459,8 @@ func (s *Server) handleGetPublicPage(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if srv.Game == "minecraft-java" {
-			if iconPath, err := files.SafeJoin(dataDir, "server-icon.png"); err == nil {
-				payload["has_icon"] = fileExists(iconPath)
+			if info, err := files.Stat(dataDir, "server-icon.png"); err == nil {
+				payload["has_icon"] = info.Mode().IsRegular()
 			}
 		}
 		if status == "running" && s.runtime != nil {
@@ -490,12 +490,7 @@ func (s *Server) handleGetPublicPageIcon(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusNotFound, "icon not found")
 		return
 	}
-	iconPath, err := files.SafeJoin(s.cfg.ServerDataDir(srv.ID), "server-icon.png")
-	if err != nil {
-		writeError(w, http.StatusNotFound, "icon not found")
-		return
-	}
-	data, err := readFileLimited(iconPath, 1<<20)
+	data, err := files.ReadFileLimit(s.cfg.ServerDataDir(srv.ID), "server-icon.png", 1<<20)
 	if err != nil {
 		writeError(w, http.StatusNotFound, "icon not found")
 		return

@@ -165,6 +165,12 @@ func (d *DB) Migrate() error {
 			server_id TEXT PRIMARY KEY,
 			FOREIGN KEY (server_id) REFERENCES servers(id) ON DELETE CASCADE
 		);`,
+		`CREATE TABLE IF NOT EXISTS revoked_sessions (
+			jti TEXT PRIMARY KEY,
+			user_id TEXT NOT NULL,
+			expires_unix INTEGER NOT NULL
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_revoked_sessions_expiry ON revoked_sessions(expires_unix);`,
 	}
 
 	for _, stmt := range stmts {

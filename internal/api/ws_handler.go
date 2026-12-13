@@ -5,9 +5,11 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/matthewgaksch/outpost/internal/auth"
+	"github.com/matthewgaksch/outpost/internal/models"
 	"github.com/gorilla/websocket"
 )
 
@@ -48,6 +50,7 @@ func (s *Server) handleServerWS(w http.ResponseWriter, r *http.Request) {
 	if id, ok := r.Context().Value(apiKeyIDCtxKey).(string); ok {
 		apiKeyID = id
 	}
+	sessionID, _ := r.Context().Value(sessionIDCtxKey).(string)
 
 	var writeMu sync.Mutex
 	sendJSON := func(v any) error {
@@ -75,6 +78,11 @@ func (s *Server) handleServerWS(w http.ResponseWriter, r *http.Request) {
 	scopes, isAPIKey := apiScopesFromCtx(r.Context())
 	canWriteByScope := !isAPIKey || auth.HasScope(scopes, auth.ScopeWrite)
 
+	// The auth tick below refreshes the user while the reader goroutine checks
+	// permissions, so share it through an atomic pointer.
+	var current atomic.Pointer[models.User]
+	current.Store(u)
+
 	done := make(chan struct{})
 	// Reader loop (commands & client ping/close)
 	go func() {
@@ -92,7 +100,7 @@ func (s *Server) handleServerWS(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			if msg.Type == "command" && msg.Command != "" {
-				if canWriteByScope && auth.HasPermission(s.db, u, srv, auth.PermConsoleWrite) {
+				if canWriteByScope && auth.HasPermission(s.db, current.Load(), srv, auth.PermConsoleWrite) {
 					_ = s.runtime.SendCommand(srv.ID, msg.Command)
 				}
 			}
@@ -118,7 +126,12 @@ func (s *Server) handleServerWS(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 			}
-			u = fresh
+			if sessionID != "" {
+				if revoked, rerr := s.db.IsSessionRevoked(sessionID); rerr != nil || revoked {
+					return
+				}
+			}
+			current.Store(fresh)
 		case ev, open := <-sub.Ch:
 			if !open {
 				return

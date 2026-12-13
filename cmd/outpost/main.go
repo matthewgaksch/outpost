@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -78,6 +79,10 @@ func main() {
 		Addr:              cfg.Listen,
 		Handler:           apiSrv.Handler(),
 		ReadHeaderTimeout: 15 * time.Second,
+		// Close idle keep-alive connections; per-request body deadlines are set
+		// by the API handler so large uploads and WebSockets are not cut off.
+		IdleTimeout:    120 * time.Second,
+		MaxHeaderBytes: 64 << 10,
 	}
 
 	go func() {
@@ -111,9 +116,15 @@ func main() {
 	}
 }
 
+// formatLocalAddr returns ":port" when the panel is reachable on localhost.
 func formatLocalAddr(listen string) string {
-	if len(listen) > 0 && listen[0] == ':' {
-		return listen
+	host, port, err := net.SplitHostPort(listen)
+	if err != nil {
+		return ""
+	}
+	switch host {
+	case "", "127.0.0.1", "localhost", "::1", "0.0.0.0", "::":
+		return ":" + port
 	}
 	return ""
 }

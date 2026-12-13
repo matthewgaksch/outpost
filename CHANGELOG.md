@@ -18,6 +18,18 @@
 - Fresh macOS and Linux installs check both ports together and ask before
   selecting alternatives. Use `--check-ports` for a read-only check.
 - Release branches run the private CI workflow on push.
+- File manager, SFTP, URL pulls, plugin installs and game configuration
+  changes can no longer follow symbolic links out of a server's directory.
+- Signing out revokes that session's token. Sessions created before this
+  release stay valid until they expire. Open SFTP connections close within
+  30 seconds when their access, password or SSH key is removed.
+- Backups skip symbolic links and list them in the backup notes instead of
+  failing. Login rate limiting keeps working under many source addresses.
+- The standalone binary listens on `127.0.0.1` by default. Set
+  `OUTPOST_LISTEN=:8080` and `OUTPOST_SFTP_LISTEN=:2022` to listen on all
+  interfaces. Docker and installer deployments are unchanged.
+- The last administrator cannot be demoted or deleted. Sub-users cannot
+  change or remove peers who hold permissions they lack.
 
 ## 1.0.0-rc.1
 

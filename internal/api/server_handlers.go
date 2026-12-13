@@ -681,7 +681,7 @@ func (s *Server) handleSwitchSoftware(w http.ResponseWriter, r *http.Request) {
 		srv.LatestBuild = ""
 		if games.IsSteamCMDGame(srv.Game) {
 			_ = os.MkdirAll(s.cfg.ServerDataDir(srv.ID), 0o755)
-			_ = os.WriteFile(filepath.Join(s.cfg.ServerDataDir(srv.ID), games.SteamForceUpdateSentinel), []byte("1"), 0o644)
+			_ = games.WriteSteamForceUpdateSentinel(s.cfg.ServerDataDir(srv.ID))
 		}
 		if err := s.db.UpdateServer(srv); err != nil {
 			return err
@@ -808,7 +808,7 @@ func (s *Server) handleReinstallServer(w http.ResponseWriter, r *http.Request) {
 		}
 		if games.IsSteamCMDGame(srv.Game) {
 			_ = os.MkdirAll(dataDir, 0o755)
-			_ = os.WriteFile(filepath.Join(dataDir, games.SteamForceUpdateSentinel), []byte("1"), 0o644)
+			_ = games.WriteSteamForceUpdateSentinel(dataDir)
 		}
 		srv.InstalledBuild = ""
 		srv.LatestBuild = ""
@@ -1052,6 +1052,23 @@ func (s *Server) handleAddSubuser(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// canManageSubuser stops a sub-user with the subusers permission from
+// downgrading or removing a peer who holds permissions the caller lacks.
+// Admins and the owner hold every permission, so they pass.
+func (s *Server) canManageSubuser(caller *models.User, srv *models.Server, targetID string) error {
+	existing, err := s.db.GetServerPermissions(srv.ID, targetID)
+	if err != nil {
+		if errors.Is(err, db.ErrNotFound) {
+			return nil // the update/delete reports the missing sub-user
+		}
+		return err
+	}
+	if err := permissionsWithinCaller(s.db, caller, srv, auth.SanitizePermissions(existing)); err != nil {
+		return errors.New("cannot manage a sub-user who has permissions you do not have")
+	}
+	return nil
+}
+
 func permissionsWithinCaller(database *db.DB, caller *models.User, srv *models.Server, perms []string) error {
 	have, _ := auth.EffectivePermissions(database, caller, srv)
 	for _, p := range perms {
@@ -1086,6 +1103,10 @@ func (s *Server) handleUpdateSubuser(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "cannot update that sub-user")
 		return
 	}
+	if err := s.canManageSubuser(u, srv, uid); err != nil {
+		writeError(w, http.StatusForbidden, err.Error())
+		return
+	}
 	perms := auth.SanitizePermissions(req.Permissions)
 	if err := permissionsWithinCaller(s.db, u, srv, perms); err != nil {
 		writeError(w, http.StatusForbidden, err.Error())
@@ -1105,6 +1126,13 @@ func (s *Server) handleDeleteSubuser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	uid := r.PathValue("uid")
+	// Anyone may leave a server; removing someone else needs at least their access.
+	if uid != u.ID {
+		if err := s.canManageSubuser(u, srv, uid); err != nil {
+			writeError(w, http.StatusForbidden, err.Error())
+			return
+		}
+	}
 	if err := s.db.DeleteServerPermission(srv.ID, uid); err != nil {
 		if errors.Is(err, db.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "sub-user not found")

@@ -465,9 +465,7 @@ func (s *Server) handleModrinthInstall(w http.ResponseWriter, r *http.Request) {
 	for i := len(manifest) - 1; i >= 0; i-- {
 		if manifest[i].ProjectID == proj.ID && manifest[i].TargetDir == spec.TargetDir {
 			if manifest[i].Filename != cleanFilename {
-				if oldPath, perr := files.SafeJoin(dataDir, spec.TargetDir+"/"+manifest[i].Filename); perr == nil {
-					_ = os.Remove(oldPath)
-				}
+				_ = files.Remove(dataDir, spec.TargetDir+"/"+manifest[i].Filename)
 			}
 			manifest = append(manifest[:i], manifest[i+1:]...)
 		}
@@ -516,12 +514,11 @@ func (s *Server) handleModrinthRemoveInstalled(w http.ResponseWriter, r *http.Re
 	}
 
 	dataDir := s.cfg.ServerDataDir(srv.ID)
-	targetPath, err := files.SafeJoin(dataDir, spec.TargetDir+"/"+filename)
-	if err != nil {
-		writeFileErr(w, err)
-		return
-	}
-	if err := os.Remove(targetPath); err != nil {
+	if err := files.Remove(dataDir, spec.TargetDir+"/"+filename); err != nil {
+		if errors.Is(err, files.ErrPathEscape) || errors.Is(err, files.ErrDeleteRoot) {
+			writeFileErr(w, err)
+			return
+		}
 		if os.IsNotExist(err) {
 			writeError(w, http.StatusNotFound, "file not found")
 			return
@@ -557,31 +554,20 @@ func buildInstalledModrinthList(dataDir string, spec modrinthVariantSpec) []map[
 		}
 	}
 
-	dirPath, err := files.SafeJoin(dataDir, spec.TargetDir)
-	if err != nil {
-		return []map[string]any{}
-	}
-	entries, err := os.ReadDir(dirPath)
+	entries, err := files.ReadDir(dataDir, spec.TargetDir)
 	if err != nil {
 		return []map[string]any{}
 	}
 
 	items := make([]map[string]any, 0, len(entries))
 	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(strings.ToLower(e.Name()), ".jar") {
+		if !e.Mode().IsRegular() || !strings.HasSuffix(strings.ToLower(e.Name()), ".jar") {
 			continue
-		}
-		info, _ := e.Info()
-		var size int64
-		var modTime time.Time
-		if info != nil {
-			size = info.Size()
-			modTime = info.ModTime()
 		}
 		item := map[string]any{
 			"filename":   e.Name(),
-			"size_bytes": size,
-			"updated_at": modTime,
+			"size_bytes": e.Size(),
+			"updated_at": e.ModTime(),
 			"target_dir": spec.TargetDir,
 		}
 		if m, ok := byFile[e.Name()]; ok {
@@ -606,11 +592,7 @@ func buildInstalledModrinthList(dataDir string, spec modrinthVariantSpec) []map[
 }
 
 func readModrinthManifest(dataDir string) []modrinthManifestEntry {
-	p, err := files.SafeJoin(dataDir, ".outpost-modrinth.json")
-	if err != nil {
-		return nil
-	}
-	b, err := os.ReadFile(p)
+	b, err := files.ReadFileLimit(dataDir, ".outpost-modrinth.json", 4<<20)
 	if err != nil {
 		return nil
 	}
@@ -666,16 +648,6 @@ func validateModrinthDownloadURL(rawURL string) error {
 }
 
 func streamModrinthJar(ctx context.Context, rawURL, rootDir, rel, expectedSHA512 string, maxBytes int64) error {
-	target, err := files.SafeJoin(rootDir, rel)
-	if err != nil {
-		return err
-	}
-	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-		return err
-	}
-	if fi, lerr := os.Lstat(target); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
-		return errors.New("refusing to replace a symlink")
-	}
 	client := &http.Client{
 		Timeout: 5 * time.Minute,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
@@ -698,39 +670,15 @@ func streamModrinthJar(ctx context.Context, rawURL, rootDir, rel, expectedSHA512
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(target), ".modrinth-*")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
 	h := sha512.New()
-	n, copyErr := io.Copy(h, io.TeeReader(io.LimitReader(resp.Body, maxBytes+1), tmp))
-	syncErr := tmp.Sync()
-	closeErr := tmp.Close()
-	if copyErr != nil || syncErr != nil || closeErr != nil || n > maxBytes {
-		_ = os.Remove(tmpName)
-		if n > maxBytes {
-			return fmt.Errorf("file exceeds %d byte limit", maxBytes)
+	_, err = files.WriteStream(rootDir, rel, io.TeeReader(resp.Body, h), maxBytes, func() error {
+		if expectedSHA512 != "" && hex.EncodeToString(h.Sum(nil)) != expectedSHA512 {
+			return errors.New("SHA-512 verification failed for downloaded Modrinth JAR")
 		}
-		if copyErr != nil {
-			return copyErr
-		}
-		if syncErr != nil {
-			return syncErr
-		}
-		return closeErr
+		return nil
+	})
+	if errors.Is(err, files.ErrFileTooBig) {
+		return fmt.Errorf("file exceeds %d byte limit", maxBytes)
 	}
-	if expectedSHA512 != "" && hex.EncodeToString(h.Sum(nil)) != expectedSHA512 {
-		_ = os.Remove(tmpName)
-		return errors.New("SHA-512 verification failed for downloaded Modrinth JAR")
-	}
-	if fi, lerr := os.Lstat(target); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
-		_ = os.Remove(tmpName)
-		return errors.New("refusing to replace a symlink")
-	}
-	if err := os.Rename(tmpName, target); err != nil {
-		_ = os.Remove(tmpName)
-		return err
-	}
-	return nil
+	return err
 }

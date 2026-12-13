@@ -2,6 +2,7 @@ package games
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha1"
 	"crypto/sha256"
 	"crypto/sha512"
@@ -12,6 +13,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -233,43 +235,173 @@ func openExclusive(path string, mode os.FileMode) (*os.File, error) {
 	return os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY|syscall.O_NOFOLLOW, mode)
 }
 
+// atomicWriteFile replaces path through os.Root rooted at its directory, so
+// neither the final component nor the temporary file can be a symlink.
 func atomicWriteFile(path string, data []byte, mode os.FileMode) error {
-	if err := rejectSymlink(path); err != nil {
-		return err
+	return writeFileInRoot(filepath.Dir(path), filepath.Base(path), data, mode)
+}
+
+func cleanRelPathInRoot(relPath string) (string, error) {
+	slash := filepath.ToSlash(strings.TrimSpace(relPath))
+	if slash == "" || strings.HasPrefix(slash, "/") {
+		return "", fmt.Errorf("invalid relative path %q", relPath)
 	}
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
+	cleaned := path.Clean(slash)
+	if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") {
+		return "", fmt.Errorf("path %q escapes root", relPath)
 	}
-	tmp, err := os.CreateTemp(dir, ".write-*")
+	return cleaned, nil
+}
+
+func verifyNoSymlinkPathInRoot(root *os.Root, cleanRel string, allowMissing bool) error {
+	parts := strings.Split(cleanRel, "/")
+	cur := ""
+	for i, part := range parts {
+		if part == "" || part == "." || part == ".." {
+			return fmt.Errorf("invalid path segment in %q", cleanRel)
+		}
+		if cur == "" {
+			cur = part
+		} else {
+			cur = cur + "/" + part
+		}
+		fi, err := root.Lstat(cur)
+		if err != nil {
+			if os.IsNotExist(err) && allowMissing {
+				return nil
+			}
+			return err
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing symlink %s", cur)
+		}
+		if i < len(parts)-1 && !fi.IsDir() {
+			return fmt.Errorf("%s is not a directory", cur)
+		}
+	}
+	return nil
+}
+
+func readFileInRoot(rootDir, relPath string, maxBytes int64) ([]byte, error) {
+	cleanRel, err := cleanRelPathInRoot(relPath)
+	if err != nil {
+		return nil, err
+	}
+	root, err := os.OpenRoot(rootDir)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	if err := verifyNoSymlinkPathInRoot(root, cleanRel, true); err != nil {
+		return nil, err
+	}
+	fi, err := root.Lstat(cleanRel)
+	if err != nil {
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s is not a regular file", cleanRel)
+	}
+	if maxBytes > 0 && fi.Size() > maxBytes {
+		return nil, fmt.Errorf("%s exceeds maximum allowed size", cleanRel)
+	}
+	f, err := root.Open(cleanRel)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	if maxBytes > 0 {
+		b, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+		if err != nil {
+			return nil, err
+		}
+		if int64(len(b)) > maxBytes {
+			return nil, fmt.Errorf("%s exceeds maximum allowed size", cleanRel)
+		}
+		return b, nil
+	}
+	return io.ReadAll(f)
+}
+
+func writeFileInRoot(rootDir, relPath string, data []byte, mode os.FileMode) error {
+	cleanRel, err := cleanRelPathInRoot(relPath)
 	if err != nil {
 		return err
 	}
-	tmpName := tmp.Name()
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
+	if err := os.MkdirAll(rootDir, 0o755); err != nil {
 		return err
 	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
+	root, err := os.OpenRoot(rootDir)
+	if err != nil {
 		return err
 	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpName)
+	defer root.Close()
+	if err := verifyNoSymlinkPathInRoot(root, cleanRel, true); err != nil {
+		return err
+	}
+	parent := path.Dir(cleanRel)
+	if parent != "." {
+		if err := root.MkdirAll(parent, 0o755); err != nil {
+			return err
+		}
+		if err := verifyNoSymlinkPathInRoot(root, parent, false); err != nil {
+			return err
+		}
+	}
+	var rnd [8]byte
+	if _, err := rand.Read(rnd[:]); err != nil {
+		return err
+	}
+	tmpName := ".write-" + hex.EncodeToString(rnd[:]) + ".tmp"
+	tmpRel := tmpName
+	if parent != "." {
+		tmpRel = parent + "/" + tmpName
+	}
+	perm := mode
+	if perm == 0 {
+		perm = 0o644
+	}
+	f, err := root.OpenFile(tmpRel, os.O_CREATE|os.O_EXCL|os.O_WRONLY, perm)
+	if err != nil {
+		return err
+	}
+	cleanup := func() {
+		_ = f.Close()
+		_ = root.Remove(tmpRel)
+	}
+	if _, err := f.Write(data); err != nil {
+		cleanup()
 		return err
 	}
 	if mode != 0 {
-		_ = os.Chmod(tmpName, mode)
+		if err := f.Chmod(mode); err != nil {
+			cleanup()
+			return err
+		}
 	}
-	if err := rejectSymlink(path); err != nil {
-		_ = os.Remove(tmpName)
+	if err := f.Sync(); err != nil {
+		cleanup()
 		return err
 	}
-	if err := os.Rename(tmpName, path); err != nil {
-		_ = os.Remove(tmpName)
+	if err := f.Close(); err != nil {
+		_ = root.Remove(tmpRel)
 		return err
 	}
-	return syncDir(dir)
+	if fi, err := root.Lstat(cleanRel); err == nil {
+		if fi.Mode()&os.ModeSymlink != 0 {
+			_ = root.Remove(tmpRel)
+			return fmt.Errorf("refusing to replace symlink %s", cleanRel)
+		}
+	} else if !os.IsNotExist(err) {
+		_ = root.Remove(tmpRel)
+		return err
+	}
+	if err := root.Rename(tmpRel, cleanRel); err != nil {
+		_ = root.Remove(tmpRel)
+		return err
+	}
+	if parent == "." {
+		return syncDir(rootDir)
+	}
+	return syncDir(filepath.Join(rootDir, filepath.FromSlash(parent)))
 }

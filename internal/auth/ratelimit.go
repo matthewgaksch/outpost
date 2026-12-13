@@ -38,6 +38,19 @@ func (rl *RateLimiter) sweep(now time.Time) {
 	rl.lastSweep = now
 }
 
+func (rl *RateLimiter) evictOldest() {
+	var oldestKey string
+	var oldest time.Time
+	for k, r := range rl.records {
+		if oldestKey == "" || r.windowEnd.Before(oldest) {
+			oldestKey, oldest = k, r.windowEnd
+		}
+	}
+	if oldestKey != "" {
+		delete(rl.records, oldestKey)
+	}
+}
+
 func (rl *RateLimiter) Allow(key string) bool {
 	if rl == nil || key == "" {
 		return true
@@ -70,7 +83,11 @@ func (rl *RateLimiter) RecordFailure(key string) {
 		rl.sweep(now)
 	}
 	if _, ok := rl.records[key]; !ok && len(rl.records) >= maxRateLimitKeys {
-		return
+		// Never drop a new failure: an attacker who fills the table (for example
+		// by rotating IPv6 addresses) would otherwise get unlimited attempts on
+		// any key not yet tracked. Evict the entry whose window ends soonest
+		// instead; keys under active attack keep extending their window.
+		rl.evictOldest()
 	}
 	rec, ok := rl.records[key]
 	if !ok || now.After(rec.windowEnd) {
