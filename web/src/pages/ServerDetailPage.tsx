@@ -364,6 +364,7 @@ export function ServerDetailPage({
         ))}
       </div>
 
+      <div key={activeTab} className="motion-tab-in">
       <React.Suspense fallback={<p role="status" className="p-6 text-sm text-neutral-400">Loading server tools…</p>}>
       {activeTab === 'console'  && (
         <ConsoleTab
@@ -436,6 +437,7 @@ export function ServerDetailPage({
         />
       )}
       </React.Suspense>
+      </div>
     </div>
   );
 }

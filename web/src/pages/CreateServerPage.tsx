@@ -638,7 +638,7 @@ export function CreateServerPage({
         <div className="xl:col-span-2 space-y-5">
           {/* STEP 1: GAME & SOFTWARE */}
           {step === 'software' && (
-            <div className="bg-[#18181b] border border-white/[0.08] rounded-2xl p-4 sm:p-6 space-y-6">
+            <div className="motion-tab-in bg-[#18181b] border border-white/[0.08] rounded-2xl p-4 sm:p-6 space-y-6">
               <div>
                 <h2 className="text-sm font-semibold text-white mb-1">Choose Game</h2>
                 <p className="text-xs text-neutral-400 mb-3">Select the game server runtime you want to deploy.</p>
@@ -820,7 +820,7 @@ export function CreateServerPage({
 
           {/* STEP 2: RESOURCES & RUNTIME */}
           {step === 'resources' && (
-            <div className="space-y-5">
+            <div className="motion-tab-in space-y-5">
               <div className="bg-[#18181b] border border-white/[0.08] rounded-2xl p-4 sm:p-6 space-y-5">
                 <div className="rounded-xl bg-[#222226] border border-white/[0.08] p-3.5 space-y-2 text-xs">
                   <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1245,7 +1245,7 @@ export function CreateServerPage({
 
           {/* STEP 3: CONFIGURATION */}
           {step === 'config' && (
-            <div className="bg-[#18181b] border border-white/[0.08] rounded-2xl p-4 sm:p-6 space-y-5">
+            <div className="motion-tab-in bg-[#18181b] border border-white/[0.08] rounded-2xl p-4 sm:p-6 space-y-5">
               <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-white/[0.08]">
                 <div>
                   <h2 className="text-sm font-semibold text-white">Game Configuration</h2>
@@ -1335,7 +1335,7 @@ export function CreateServerPage({
 
           {/* STEP 4: OPTIONAL PLUGINS / MODS (MINECRAFT JAVA) */}
           {step === 'plugins' && isMCJava && (
-            <div className="bg-[#18181b] border border-white/[0.08] rounded-2xl p-4 sm:p-6 space-y-4">
+            <div className="motion-tab-in bg-[#18181b] border border-white/[0.08] rounded-2xl p-4 sm:p-6 space-y-4">
               {variant === 'vanilla' ? (
                 <div className="py-8 text-center space-y-4">
                   <div className="flex justify-center">
@@ -1646,7 +1646,7 @@ export function CreateServerPage({
 
           {/* FINAL STEP: PUBLIC PAGE & REVIEW */}
           {step === 'review' && (
-            <div className="space-y-5">
+            <div className="motion-tab-in space-y-5">
               <div className="bg-[#18181b] border border-white/[0.08] rounded-2xl p-4 sm:p-6 space-y-4">
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div className="flex items-center gap-2.5">

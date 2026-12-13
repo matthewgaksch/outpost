@@ -1,4 +1,4 @@
-import React, { useEffect, useId, useState } from 'react';
+import React, { useEffect, useId, useRef, useState } from 'react';
 import type { ServerStatus } from '../types';
 
 export function OutpostLogo({ className = 'w-8 h-8' }: { className?: string }) {
@@ -105,6 +105,34 @@ export function SparklineChart({
   );
 }
 
+const EXIT_MS = 140;
+
+function prefersReducedMotion(): boolean {
+  return typeof window !== 'undefined' && !!window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+}
+
+/**
+ * Keeps an element mounted for a short exit animation after `open` turns false.
+ * Returns whether to render at all and whether it is currently closing.
+ */
+export function usePresence(open: boolean, exitMs = EXIT_MS): { mounted: boolean; closing: boolean } {
+  const [mounted, setMounted] = useState(open);
+  useEffect(() => {
+    if (open) {
+      setMounted(true);
+      return;
+    }
+    if (!mounted) return;
+    if (prefersReducedMotion()) {
+      setMounted(false);
+      return;
+    }
+    const t = window.setTimeout(() => setMounted(false), exitMs);
+    return () => window.clearTimeout(t);
+  }, [open, mounted, exitMs]);
+  return { mounted: open || mounted, closing: !open && mounted };
+}
+
 export function Modal({
   open,
   onClose,
@@ -121,14 +149,27 @@ export function Modal({
   maxWidth?: string;
 }) {
   const titleId = useId();
-  if (!open) return null;
+  const { mounted, closing } = usePresence(open);
+  // While the exit animation plays, keep showing what was on screen when it closed:
+  // callers often clear the data their children read at the same moment they close.
+  const last = useRef({ title, subtitle, children });
+  if (open) last.current = { title, subtitle, children };
+  if (!mounted) return null;
+  const shown = open ? { title, subtitle, children } : last.current;
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-2.5 sm:p-4 bg-black/75 backdrop-blur-sm">
-      <div role="dialog" aria-labelledby={titleId} className={`w-full ${maxWidth} bg-[#18181b] border border-white/[0.1] rounded-2xl shadow-2xl overflow-hidden max-h-[92vh] flex flex-col`}>
+    <div
+      aria-hidden={closing || undefined}
+      className={`fixed inset-0 z-50 flex items-center justify-center p-2.5 sm:p-4 bg-black/75 backdrop-blur-sm ${
+        closing ? 'motion-overlay-out pointer-events-none' : 'motion-overlay-in'
+      }`}
+    >
+      <div role="dialog" aria-labelledby={titleId} className={`w-full ${maxWidth} bg-[#18181b] border border-white/[0.1] rounded-2xl shadow-2xl overflow-hidden max-h-[92vh] flex flex-col ${
+        closing ? 'motion-pop-out' : 'motion-pop-in'
+      }`}>
         <div className="px-4 sm:px-6 py-3.5 sm:py-4 border-b border-white/[0.08] flex items-center justify-between gap-3">
           <div className="min-w-0">
-            <h3 id={titleId} className="text-sm sm:text-base font-semibold text-white truncate">{title}</h3>
-            {subtitle && <p className="text-xs text-neutral-400 mt-0.5">{subtitle}</p>}
+            <h3 id={titleId} className="text-sm sm:text-base font-semibold text-white truncate">{shown.title}</h3>
+            {shown.subtitle && <p className="text-xs text-neutral-400 mt-0.5">{shown.subtitle}</p>}
           </div>
           <button
             type="button"
@@ -139,7 +180,7 @@ export function Modal({
             ✕
           </button>
         </div>
-        <div className="p-4 sm:p-6 overflow-y-auto">{children}</div>
+        <div className="p-4 sm:p-6 overflow-y-auto">{shown.children}</div>
       </div>
     </div>
   );
@@ -176,7 +217,7 @@ export function ConfirmModal({
     }
   }, [open]);
 
-  if (!open) return null;
+  // No early return when closed: Modal keeps the last content mounted for its exit animation.
   const ready = !confirmText || typed === confirmText;
 
   const submit = async (e: React.FormEvent) => {
@@ -252,14 +293,32 @@ export interface ToastItem {
 }
 
 export function ToastContainer({ toasts, onDismiss }: { toasts: ToastItem[]; onDismiss: (id: number) => void }) {
-  if (toasts.length === 0) return null;
+  // Keep removed toasts briefly so they can fade out instead of vanishing.
+  const [leaving, setLeaving] = useState<ToastItem[]>([]);
+  const prev = useRef<ToastItem[]>(toasts);
+  useEffect(() => {
+    const ids = new Set(toasts.map((t) => t.id));
+    const gone = prev.current.filter((t) => !ids.has(t.id));
+    prev.current = toasts;
+    if (gone.length === 0 || prefersReducedMotion()) return;
+    setLeaving((l) => [...l, ...gone]);
+    const goneIds = new Set(gone.map((t) => t.id));
+    // No cleanup: each batch must always be cleared, even if more toasts change meanwhile.
+    window.setTimeout(() => setLeaving((l) => l.filter((t) => !goneIds.has(t.id))), EXIT_MS);
+  }, [toasts]);
+
+  const leavingIds = new Set(leaving.map((t) => t.id));
+  const shown = [...toasts, ...leaving.filter((t) => !toasts.some((x) => x.id === t.id))].sort((a, b) => a.id - b.id);
+  if (shown.length === 0) return null;
   return (
     <div className="fixed bottom-4 left-4 right-4 sm:left-auto sm:right-4 z-50 flex flex-col gap-2 sm:max-w-sm">
-      {toasts.map((t) => (
+      {shown.map((t) => (
         <div
           key={t.id}
           onClick={() => onDismiss(t.id)}
           className={`px-4 py-2.5 rounded-xl border shadow-xl text-xs cursor-pointer transition ${
+            leavingIds.has(t.id) ? 'motion-toast-out pointer-events-none' : 'motion-toast-in'
+          } ${
             t.isError
               ? 'bg-[#1f1618] border-red-500/35 text-red-200'
               : 'bg-[#18181b] border-white/[0.14] text-white'
