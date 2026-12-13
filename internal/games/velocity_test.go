@@ -15,6 +15,9 @@ import (
 	"github.com/matthewgaksch/outpost/internal/models"
 )
 
+// testForwardingSecret is a fixed, non-secret value for forwarding tests.
+var testForwardingSecret = strings.Repeat("0123456789abcdef", 2)
+
 func TestSelectVelocityJavaImage(t *testing.T) {
 	cases := []struct {
 		ver, override string
@@ -87,7 +90,7 @@ func TestVelocityDriverListResolveAndPrepare(t *testing.T) {
 	}
 
 	ctx := WithProxyContext(context.Background(), ProxyContext{
-		Secret:      "0123456789abcdef0123456789abcdef",
+		Secret:      testForwardingSecret,
 		NetworkName: "outpost-proxy-vel1",
 		Routes: []ProxyRouteTarget{
 			{Name: "lobby", Address: "outpost-1:25566", Domains: []string{"mc.example.test"}, IsDefault: true},
@@ -144,7 +147,7 @@ func TestVelocityDriverListResolveAndPrepare(t *testing.T) {
 	}
 
 	secretBytes, err := os.ReadFile(filepath.Join(dataDir, "forwarding.secret"))
-	if err != nil || strings.TrimSpace(string(secretBytes)) != "0123456789abcdef0123456789abcdef" {
+	if err != nil || strings.TrimSpace(string(secretBytes)) != testForwardingSecret {
 		t.Fatalf("unexpected forwarding.secret: %q %v", string(secretBytes), err)
 	}
 	// First boot leaves config.yml uncreated so Geyser generates its complete default file and reads GEYSER_* env vars.
@@ -373,7 +376,7 @@ func TestVelocityTomlRoundTripHaproxyAndTryList(t *testing.T) {
 	}
 	writeBuildMarker(filepath.Join(dir, ".outpost-build.json"), "velocity-4.3.1-45")
 	ctx := WithProxyContext(context.Background(), ProxyContext{
-		Secret: "0123456789abcdef0123456789abcdef",
+		Secret: testForwardingSecret,
 		Routes: []ProxyRouteTarget{
 			{Name: "lobby", Address: "outpost-1:25566", IsDefault: true},
 			{Name: "smp", Address: "outpost-2:25567"},
