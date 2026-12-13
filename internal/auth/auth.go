@@ -7,9 +7,9 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/matthewgaksch/outpost/internal/models"
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
+	"github.com/matthewgaksch/outpost/internal/models"
 	"golang.org/x/crypto/bcrypt"
 )
 

@@ -8,9 +8,9 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/gorilla/websocket"
 	"github.com/matthewgaksch/outpost/internal/auth"
 	"github.com/matthewgaksch/outpost/internal/models"
-	"github.com/gorilla/websocket"
 )
 
 func (s *Server) wsUpgrader() *websocket.Upgrader {

@@ -2,7 +2,7 @@
 
 A lightweight, self-hosted game server panel built as a single static binary (or single-container Docker deployment) with an embedded React UI and SQLite database.
 
-The [public website and documentation](https://outpost.gaksch.net) live in the separate `outpost-site` project. The management panel and self-hosted server pages are built from `web/`. When releasing changes to `scripts/install.sh` or `scripts/uninstall.sh`, refresh the website's copies as described in its README.
+The [website and documentation](https://outpost.gaksch.net) are maintained separately and are not part of this repository. The management panel and self-hosted server pages are built from `web/`.
 
 ## Supported Games
 
@@ -167,6 +167,7 @@ OUTPOST_LISTEN=127.0.0.1:8080 OUTPOST_SFTP_LISTEN=127.0.0.1:2022 ./bin/outpost
 | `OUTPOST_CONTAINER_UID` | auto (Linux non-root) | UID passed to game server containers |
 | `OUTPOST_CONTAINER_GID` | auto (Linux non-root) | GID passed to game server containers |
 | `OUTPOST_RELEASE_REPO` | `matthewgaksch/outpost` | GitHub `owner/repo` checked for Outpost self-updates |
+| `OUTPOST_CHANNEL` | `""` | Docker installs only. `stable`, `preview` or `development` checks the signed update channel at outpost.gaksch.net instead of GitHub releases. The website installer sets `preview`; leave it empty for builds from source or forks |
 
 ## Project resources
 
@@ -175,3 +176,5 @@ OUTPOST_LISTEN=127.0.0.1:8080 OUTPOST_SFTP_LISTEN=127.0.0.1:2022 ./bin/outpost
 ## License
 
 Copyright © 2026 Matthew Gaksch. Gaksch Outpost is licensed under the [Apache License 2.0](LICENSE).
+
+Gaksch Outpost is not an official Minecraft product and is not affiliated with or endorsed by Mojang, Microsoft, Re-Logic, Pocketpair, Iron Gate, Coffee Stain, Valve, PaperMC, GeyserMC or any other project it supports. All product names and trademarks belong to their respective owners. Outpost downloads game server software from each publisher's official sources on your machine, and you are responsible for accepting each game's licence terms, such as the Minecraft EULA.

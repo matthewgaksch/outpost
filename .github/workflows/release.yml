@@ -43,6 +43,15 @@ jobs:
       - name: Test Web UI
         run: cd web && pnpm test
 
+      - name: Check Go formatting
+        run: |
+          unformatted=$(gofmt -l cmd internal web/embed.go)
+          if [ -n "$unformatted" ]; then
+            echo "Run gofmt -w on these files:"
+            echo "$unformatted"
+            exit 1
+          fi
+
       - name: Run Go Tests
         run: go vet ./... && go test -race -count=1 -v ./...
 

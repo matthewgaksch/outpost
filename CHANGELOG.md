@@ -18,6 +18,18 @@
 - Fresh macOS and Linux installs check both ports together and ask before
   selecting alternatives. Use `--check-ports` for a read-only check.
 - Release branches run the private CI workflow on push.
+- Experimental Velocity proxy servers route players to linked Outpost
+  backends or external servers with modern forwarding. Each backend shares a
+  private Docker network with the proxy only. The Network tab manages routes,
+  their order and forced hosts, shows pending restarts with Start and Restart
+  buttons, and keeps manual velocity.toml edits outside the managed keys.
+  Velocity 3.3.0 or newer is required. Bedrock cross-play on the proxy copies
+  the Floodgate key to Paper and Purpur backends when the proxy starts.
+- New Fabric and Forge servers reserve 1024 MiB of container memory above the
+  JVM heap. Existing servers keep their current limit.
+- Pages, server tabs, dialogs, toasts and the mobile menu animate subtly.
+  Reduced-motion settings turn the movement off.
+- CI rejects Go files that are not formatted with gofmt.
 - File manager, SFTP, URL pulls, plugin installs and game configuration
   changes can no longer follow symbolic links out of a server's directory.
 - Signing out revokes that session's token. Sessions created before this
