@@ -2,6 +2,8 @@
 
 ## 1.0.0-rc.2 (in development)
 
+- Windows Uninstall now offers data retention or confirmed full removal.
+  It checks volume ownership and preserves shared images and unrelated files.
 - The macOS and Linux uninstaller offers keep, remove all and cancel. It
   verifies Docker-side data on OrbStack and protects shared image tags.
 - New Bedrock servers reserve one port for both TCP and UDP and use NetherNet.

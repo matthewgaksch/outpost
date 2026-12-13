@@ -45,6 +45,10 @@ Var RestartOnFailure
 Var StartField
 Var OpenField
 Var RestartField
+Var KeepField
+Var PurgeField
+Var DeleteField
+Var RemovalArgs
 Var DockerStatus
 Var DockerOK
 Var InstalledVersion
@@ -82,8 +86,7 @@ Page custom OptionsPage OptionsLeave
 Page custom StartupPage StartupLeave
 Page custom ReviewPage ReviewLeave
 !insertmacro MUI_PAGE_INSTFILES
-!define MUI_UNCONFIRMPAGE_TEXT_TOP "This removes the Outpost panel and its application files. Worlds, backups, saved settings, and other Docker containers are kept.$\r$\n$\r$\nKeep Docker Desktop running during removal."
-!insertmacro MUI_UNPAGE_CONFIRM
+UninstPage custom un.RemovalPage un.RemovalLeave
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "English"
 
@@ -441,7 +444,59 @@ Function ReviewLeave
   ${NSD_GetState} $LaunchField $Launch
 FunctionEnd
 
+Function un.RemovalPage
+  !insertmacro MUI_HEADER_TEXT "Uninstall Gaksch Outpost" "Choose what to keep. Leave Docker Desktop running."
+  nsDialogs::Create 1018
+  Pop $0
+  ${If} $0 == error
+    Abort
+  ${EndIf}
+  ${NSD_CreateLabel} 0 0 100% 22u "Both options remove this panel, managed game containers, app files and shortcuts. Stop active games first."
+  Pop $0
+  ${NSD_CreateRadioButton} 0 26u 100% 12u "Keep my data (recommended)"
+  Pop $KeepField
+  ${NSD_Check} $KeepField
+  ${NSD_OnClick} $KeepField un.RemovalChanged
+  ${NSD_CreateLabel} 12u 41u 95% 21u "Keep worlds, accounts, local backups, settings and Docker images for a future reinstall."
+  Pop $0
+  ${NSD_CreateRadioButton} 0 65u 100% 12u "Remove all local data and unused images"
+  Pop $PurgeField
+  ${NSD_OnClick} $PurgeField un.RemovalChanged
+  ${NSD_CreateLabel} 12u 80u 95% 29u "Permanently delete this installation's data volume and settings. Shared Docker images and remote backups stay in place."
+  Pop $0
+  ${NSD_CreateLabel} 12u 114u 95% 12u "To remove all local data, type DELETE below."
+  Pop $0
+  ${NSD_CreateText} 12u 129u 60% 13u ""
+  Pop $DeleteField
+  EnableWindow $DeleteField 0
+  nsDialogs::Show
+FunctionEnd
+
+Function un.RemovalChanged
+  Pop $0
+  ${NSD_GetState} $PurgeField $1
+  ${NSD_SetText} $DeleteField ""
+  EnableWindow $DeleteField $1
+  ${If} $1 == ${BST_CHECKED}
+    ${NSD_SetFocus} $DeleteField
+  ${EndIf}
+FunctionEnd
+
+Function un.RemovalLeave
+  StrCpy $RemovalArgs "-RemovalMode Keep"
+  ${NSD_GetState} $PurgeField $0
+  ${If} $0 == ${BST_CHECKED}
+    ${NSD_GetText} $DeleteField $1
+    ${If} $1 S!= "DELETE"
+      MessageBox MB_ICONEXCLAMATION|MB_OK "Type DELETE exactly to remove all local data, or select Keep my data."
+      Abort
+    ${EndIf}
+    StrCpy $RemovalArgs "-RemovalMode RemoveAll -ConfirmRemoval DELETE"
+  ${EndIf}
+FunctionEnd
+
 Function un.onInit
+  StrCpy $RemovalArgs "-RemovalMode Keep"
   ReadRegStr $INSTDIR HKCU "${UNINSTALL_KEY}" "InstallLocation"
   ${If} $INSTDIR == ""
     Abort
@@ -496,7 +551,7 @@ Section "Uninstall"
   InitPluginsDir
   SetOutPath "$PLUGINSDIR"
   File "${__FILEDIR__}\..\install-windows.ps1"
-  nsExec::ExecToLog '"${POWERSHELL}" -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File "$PLUGINSDIR\install-windows.ps1" -Setup -Action Uninstall'
+  nsExec::ExecToLog '"${POWERSHELL}" -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File "$PLUGINSDIR\install-windows.ps1" -Setup -Action Uninstall $RemovalArgs'
   Pop $0
   ${If} $0 != "0"
     MessageBox MB_OK|MB_ICONSTOP "Outpost could not be removed. Keep Docker Desktop running and see the details for the error. You can retry from Installed apps." /SD IDOK

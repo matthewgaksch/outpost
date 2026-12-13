@@ -9,6 +9,8 @@ param(
     [int]$SftpPort = 2022,
     [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9./:@_-]*$')]
     [string]$Image = 'ghcr.io/matthewgaksch/outpost:latest',
+    [ValidateSet('Keep', 'RemoveAll')][string]$RemovalMode,
+    [string]$ConfirmRemoval,
     [switch]$Setup,
     [switch]$PromptPorts,
     [ValidateSet(0, 1)][int]$DesktopShortcut = 1,
@@ -132,6 +134,108 @@ function Remove-OutpostContainer {
     foreach ($id in (Get-OutpostContainer)) {
         Invoke-Docker container stop --time 30 $id | Out-Null
         Invoke-Docker container rm $id | Out-Null
+    }
+}
+
+function Get-OutpostRemovalPlan([bool]$Purge) {
+    $panels = @(Get-OutpostContainer -RequireExclusive)
+    if ($panels.Count -gt 1) { throw 'Multiple matching Outpost panels. No changes made.' }
+    if (!$panels.Count) {
+        if ($Purge) { throw 'Cannot prove volume ownership without the installed panel. Reinstall before removing data.' }
+        return
+    }
+
+    $panel = (Invoke-Docker container inspect $panels[0] | ConvertFrom-Json)[0]
+    $mount = @($panel.Mounts | Where-Object { $_.Destination -ceq '/data' })
+    if ($mount.Count -ne 1 -or $mount[0].Type -ne 'volume' -or $mount[0].Name -cne $volume -or
+        "OUTPOST_DATA_VOLUME=$volume" -cnotin $panel.Config.Env) {
+        throw 'The registered panel uses an unexpected data volume. No changes made.'
+    }
+    if ($Purge) {
+        $disk = (Invoke-Docker volume inspect $volume | ConvertFrom-Json)[0]
+        if ($disk.Name -cne $volume -or $disk.Driver -ne 'local' -or $disk.Options) {
+            throw 'Cannot safely remove a custom or externally mounted volume.'
+        }
+        if (!(Test-Path -LiteralPath $compose -PathType Leaf) -or
+            !(Select-String -LiteralPath $compose -SimpleMatch "OUTPOST_DATA_VOLUME: $volume" -Quiet) -or
+            $saved.OUTPOST_IMAGE -cne $panel.Config.Image) {
+            throw 'The panel and saved configuration differ. No changes made.'
+        }
+    }
+
+    # Check stopped containers too. Match the exact volume, server label and
+    # Docker volume subpath before treating a container as an owned game.
+    $games = @()
+    foreach ($id in (Invoke-Docker container ls -aq --no-trunc --filter "volume=$volume")) {
+        if ($id -eq $panel.Id) { continue }
+        $item = (Invoke-Docker container inspect $id | ConvertFrom-Json)[0]
+        $mounts = @($item.Mounts | Where-Object { $_.Type -eq 'volume' -and $_.Name -ceq $volume })
+        if (!$mounts.Count) { continue }
+        $labels = $item.Config.Labels
+        $server = $labels.'outpost.server_id'
+        $spec = @($item.HostConfig.Mounts | Where-Object { $_.Target -ceq '/data' -and $_.Source -ceq $volume })
+        if ($labels.'outpost.managed' -ceq 'true' -and $server -cmatch '^[a-zA-Z0-9_-]+$' -and
+            $mounts.Count -eq 1 -and $mounts[0].Destination -ceq '/data' -and
+            $spec.Count -eq 1 -and $spec[0].VolumeOptions.Subpath -ceq "servers/$server") {
+            $games += $item
+        } elseif ($Purge) {
+            throw "Another container uses $volume. No changes made. Check Docker Desktop before retrying."
+        }
+    }
+    $panel
+    $games
+}
+
+function Remove-OutpostImages($Containers) {
+    foreach ($item in $Containers) {
+        $tag = $item.Config.Image
+        if ($tag -cnotmatch '^[a-z0-9][a-z0-9./:_-]*:[A-Za-z0-9_.-]+$' -or $tag -like 'sha256:*') { continue }
+        try {
+            if (Invoke-Docker container ls -aq --filter "ancestor=$($item.Image)") {
+                Write-Host "Keeping shared image $tag."
+                continue
+            }
+            $current = Invoke-Docker image inspect --format '{{.Id}}' $tag 2>$null
+            if ($current -cne $item.Image) { Write-Host "Keeping changed tag $tag."; continue }
+            Invoke-Docker image rm --no-prune $tag | Out-Null
+            Write-Host "Removed image $tag."
+        } catch { Write-Warning "Could not remove image $tag. Check Docker Desktop." }
+    }
+}
+
+function Remove-OutpostInstallation([bool]$Purge) {
+    $owned = @(Get-OutpostRemovalPlan $Purge)
+    Close-OutpostTray
+    foreach ($item in $owned) {
+        Invoke-Docker container stop --time 60 $item.Id | Out-Null
+    }
+    foreach ($item in $owned) { Invoke-Docker container rm $item.Id | Out-Null }
+    if ($Purge) {
+        # Never force removal. Docker also rejects a newly attached volume.
+        Invoke-Docker volume rm $volume | Out-Null
+        Remove-OutpostImages $owned
+        foreach ($file in @($compose, $settingsFile)) {
+            Assert-OrdinaryPath $file
+            if (Test-Path -LiteralPath $file) { Remove-Item -LiteralPath $file -Force }
+        }
+    }
+    if ($owned.Count) {
+        try {
+            $net = Invoke-Docker network ls -q --no-trunc --filter "label=com.docker.compose.project=$project" --filter 'label=com.docker.compose.network=default'
+            foreach ($id in $net) {
+                if ($id -in $owned[0].NetworkSettings.Networks.PSObject.Properties.Value.NetworkID) {
+                    Invoke-Docker network rm $id | Out-Null
+                }
+            }
+        } catch { Write-Warning 'Docker retained the project network.' }
+    }
+    Update-OutpostShortcuts -Remove -PreviousPort $savedPort
+    if (Test-Path -LiteralPath $installScript) { Remove-Item -LiteralPath $installScript }
+    if ($Purge) {
+        if (!(Get-ChildItem -LiteralPath $root -Force | Select-Object -First 1)) { [IO.Directory]::Delete($root) }
+        Write-Host 'Removed Outpost and its local data. Remote backups were not changed.'
+    } else {
+        Write-Host "Kept data volume $volume, saved configuration and Docker images."
     }
 }
 
@@ -558,6 +662,27 @@ if ($Action -eq 'Preferences') {
     return
 }
 
+if ($Action -eq 'Uninstall') {
+    if (!$RemovalMode) {
+        if ($Setup) { $RemovalMode = 'Keep' }
+        else {
+            $choice = Read-Host 'Uninstall Outpost: 1 Keep data (default), 2 Remove all including unused images, 3 Cancel'
+            switch ($choice) {
+                '' { $RemovalMode = 'Keep' }
+                '1' { $RemovalMode = 'Keep' }
+                '2' { $RemovalMode = 'RemoveAll' }
+                default { Write-Host 'Cancelled. No changes made.'; return }
+            }
+        }
+    }
+    if ($RemovalMode -eq 'RemoveAll') {
+        if (!$Setup -and !$PSBoundParameters.ContainsKey('ConfirmRemoval')) {
+            $ConfirmRemoval = Read-Host "Permanently erase $volume including worlds, keys, accounts and backups? Type DELETE"
+        }
+        if ($ConfirmRemoval -cne 'DELETE') { throw 'Removal cancelled. Type DELETE to confirm full removal.' }
+    }
+} elseif ($RemovalMode -or $ConfirmRemoval) { throw 'Removal options require -Action Uninstall.' }
+
 $lock = [Threading.Mutex]::new($false, "Global\$project")
 $locked = $false
 try {
@@ -610,11 +735,7 @@ try {
     }
 
     if ($Action -eq 'Uninstall') {
-        Close-OutpostTray
-        Remove-OutpostContainer
-        Update-OutpostShortcuts -Remove -PreviousPort $savedPort
-        if (Test-Path -LiteralPath $installScript) { Remove-Item -LiteralPath $installScript }
-        Write-Host "Outpost app files removed. Data volume $volume and saved configuration were kept."
+        Remove-OutpostInstallation ($RemovalMode -eq 'RemoveAll')
         return
     }
 

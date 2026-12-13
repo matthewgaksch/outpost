@@ -43,7 +43,7 @@ New installations use TCP 8080 for the panel and 2022 for SFTP. If either is una
 
 The optional [Windows tray icon](docs/windows-docker.md#system-tray) shows panel and Docker status. Double-click to open the dashboard or right-click for panel controls and update checks. Use **Preferences** or search Start for **Gaksch Outpost Settings** to change startup, recovery, tray visibility and automatic update checks.
 
-To update, run the Setup executable from the newer release. Docker Desktop must be running while Outpost and its game servers are in use. The named Docker volume `gaksch-outpost-windows-data` stores the panel database, worlds, and backups across updates and uninstalls.
+To update, run the Setup executable from the newer release. Docker Desktop must be running while Outpost and its game servers are in use. The named Docker volume `gaksch-outpost-windows-data` stores the panel database, worlds and backups across updates. In [Windows Uninstall](docs/windows-docker.md), **Keep my data** is the default. Complete removal requires typing `DELETE`.
 
 For unattended or manual installs, see the [Windows Docker guide](docs/windows-docker.md).
 

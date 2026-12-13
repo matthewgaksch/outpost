@@ -17,7 +17,7 @@ Docker Desktop itself may require reopening Setup to pick up the new PATH.
 Review the settings and optionally select **Open Outpost when Setup finishes**.
 Use **Back** to make changes or **Cancel** to leave without installing.
 Updates retain the registered folder and preselect your previous choices.
-To change the launcher folder, uninstall and reinstall. The settings and
+To change the launcher folder, uninstall with **Keep my data** and reinstall. The settings and
 management script live under `%LOCALAPPDATA%\Gaksch\Outpost`. Server files and
 backups stay in Docker's `gaksch-outpost-windows-data` volume.
 
@@ -127,7 +127,12 @@ Setup detects an existing installation from the Windows registry and reuses its 
 
 Keep Docker Desktop running. For a Setup installation, use **Settings → Apps → Installed apps → Gaksch Outpost → Uninstall**. For a PowerShell installation, run `.\outpost.ps1 -Action Uninstall` from the installed directory.
 
-Uninstall stops and removes the panel container and removes its launcher and shortcuts. It keeps the data volume, Compose file, and saved settings. On reinstall, Setup regenerates its Compose file from the saved ports and image selection. Use the manual Compose method for custom container settings. Game containers keep their existing state. Stop them in the panel first if you also want to shut them down.
+Stop games cleanly and export important backups outside Docker Desktop first. Both uninstall choices remove the panel and its managed game containers, shortcuts and application files. Cancel before proceeding to leave the installation alone.
+
+- **Keep my data** is the default, including silent Setup removal. It retains the Docker volume, Compose file, saved ports and images. Reinstall with the same Windows account and Docker Desktop engine to reuse them.
+- **Remove all local data and unused images** requires typing `DELETE`. It removes the verified `gaksch-outpost-windows-data` volume, including worlds, local backups, keys and accounts. It deletes the generated Compose and settings files and removes unused image tags identified from this panel and its games. Shared or replaced tags, unrelated files and remote backups remain. Removal stops before making changes if another container uses the volume.
+
+The standalone PowerShell uninstaller prompts for the same choices. Use `-Action Uninstall -RemovalMode Keep` to keep data without prompting. Use Installed apps for a Setup installation so Windows removes the application registration and binaries too.
 
 ## Install manually with Docker Compose
 
