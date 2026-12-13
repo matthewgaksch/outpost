@@ -43,10 +43,40 @@ sftp=28682
 if [[ $(uname) == Linux ]]; then web=28781; sftp=28782; fi
 HOMEBREW_OUTPOST_PORT=$web HOMEBREW_OUTPOST_SFTP_PORT=$sftp brew install optest/local/outpost
 "$ctl" status
+# Use a real disposable account to detect a fresh or damaged SQLite database.
+export OUTPOST_TEST_PASSWORD
+OUTPOST_TEST_PASSWORD=$(openssl rand -hex 20)
+verify_account() {
+  python3 - "$web" "$1" <<'PYTHON'
+import json
+import os
+import sys
+import urllib.request
+
+base = f"http://127.0.0.1:{int(sys.argv[1])}/api/auth/"
+password = os.environ["OUTPOST_TEST_PASSWORD"]
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def post(path, **body):
+    request = urllib.request.Request(base + path, json.dumps(body).encode(),
+                                     {"Content-Type": "application/json"})
+    with opener.open(request, timeout=15) as response:
+        return json.load(response)
+
+
+if sys.argv[2] == "create":
+    post("setup", username="fixture", email="fixture@example.test", password=password)
+assert post("login", login="fixture", password=password)["token"]
+print("PASS disposable administrator login")
+PYTHON
+}
+verify_account create
 docker exec opbrewfixture sh -ec 'mkdir -p /data/servers/testworld; echo keep >/data/servers/testworld/world; sha256sum /data/jwt.secret /data/servers/testworld/world' > "$d/check"
 game=$(docker run -d --init --network none --label outpost.managed=true --name opbrewfixture-game --mount "type=bind,src=$root/data/servers/testworld,dst=/data" --entrypoint sleep "outpost-cloudflare:aabbbcc01-$arch" 3600)
 docker inspect -f '{{.State.StartedAt}}' "$game" > "$d/start"
 check_state() {
+  verify_account login
   docker exec -i opbrewfixture sha256sum -c - < "$d/check"
   docker inspect -f '{{.State.StartedAt}}' "$game" | cmp "$d/start" -
   grep -qx "OUTPOST_PORT=$web" "$root/.env"
@@ -61,6 +91,7 @@ python3 "$d/scripts/package-homebrew.py" "$d/images" "$d/bad" --version 1.0.0-rc
 sed "s|https://outpost.gaksch.net/downloads|file://$d/bad|" "$d/bad/outpost.rb" > "$tap/Casks/outpost.rb"
 if brew upgrade outpost; then echo "Expected health check failure"; exit 1; fi
 "$ctl" status
+verify_account login
 docker exec -i opbrewfixture sha256sum -c - < "$d/check"
 grep -qx "OUTPOST_IMAGE=outpost-cloudflare:aabbbcc01-$arch" "$root/.env"
 cp "$d/2.rb" "$tap/Casks/outpost.rb"

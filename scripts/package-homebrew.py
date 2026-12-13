@@ -2,6 +2,9 @@
 import argparse
 import hashlib
 import io
+import json
+import subprocess
+import tempfile
 from pathlib import Path
 import re
 import tarfile
@@ -12,28 +15,54 @@ parser.add_argument("manifest", type=Path, help="preview.txt or legacy images.tx
 parser.add_argument("dest", type=Path)
 parser.add_argument("--version", help="Required for a legacy manifest")
 args = parser.parse_args()
-rows = args.manifest.read_text().splitlines()
-version = args.version
-if rows[0].startswith("outpost "):
-    _, channel, version, sequence = rows.pop(0).split()
-if not version or not re.fullmatch(r"[0-9][a-zA-Z0-9.-]+", version):
-    parser.error("Invalid version")
 root = Path(__file__).resolve().parent
+raw_manifest = args.manifest.read_bytes()
+rows = raw_manifest.decode("ascii").splitlines()
+version = args.version
+if not rows:
+    parser.error("Empty release manifest")
+if rows[0].startswith("outpost ") or args.manifest.name == "preview.txt":
+    if version or not re.fullmatch(r"outpost preview [0-9][a-zA-Z0-9.-]* [1-9][0-9]*", rows[0]):
+        parser.error("Invalid signed preview header")
+    # Verify the exact bytes being parsed against the panel's pinned key.
+    channel = (root.parent / "internal/updater/channel.go").read_text()
+    key = re.search(r"-----BEGIN PUBLIC KEY-----.*?-----END PUBLIC KEY-----", channel, re.S)
+    if not key:
+        parser.error("Missing preview signing key")
+    with tempfile.TemporaryDirectory() as tmp:
+        pub = Path(tmp) / "release.pem"
+        pub.write_text(key.group() + "\n")
+        result = subprocess.run(["openssl", "dgst", "-sha256", "-verify", str(pub),
+                                 "-signature", str(args.manifest) + ".sig"], input=raw_manifest)
+        if result.returncode:
+            parser.error("Invalid preview signature")
+    version = rows.pop(0).split()[2]
+elif not version:
+    parser.error("Legacy manifests require --version")
+if not re.fullmatch(r"[0-9][a-zA-Z0-9.-]+", version):
+    parser.error("Invalid version")
+if len(rows) != 2 or any(not re.fullmatch(r"(arm64|amd64) [0-9a-f]{7,40} [0-9a-f]{64}", row) for row in rows):
+    parser.error("Expected exactly two architecture records")
+records = [row.split() for row in rows]
+if len({arch for arch, _, _ in records}) != 2 or len({build for _, build, _ in records}) != 1:
+    parser.error("Expected ARM64 and AMD64 images of the same build")
+images = {}
+for arch, build, digest in records:
+    image = (args.manifest.parent / f"outpost-{build}-{arch}.tar.gz").read_bytes()
+    if hashlib.sha256(image).hexdigest() != digest:
+        parser.error(f"Checksum mismatch for {arch}")
+    images[arch] = image
 source = (root / "install.sh").read_text()
 compose = source.split('cat > "$COMP_TMP" <<\'EOF\'\n')[1].split("\nEOF")[0] + "\n"
 uninstall = (root / "uninstall.sh").read_text()
 # Cask installs are user-owned. Never invoke sudo or touch a shell installation.
-assert uninstall.count("CASK=0") == 1
+if uninstall.count("CASK=0") != 1:
+    parser.error("Missing cask uninstaller switch")
 uninstall = uninstall.replace("CASK=0", "CASK=1")
 args.dest.mkdir(parents=True, exist_ok=False)
 hashes = {}
-for line in rows:
-    arch, build, digest = line.split()
-    if arch not in ("arm64", "amd64") or arch in hashes or not re.fullmatch("[0-9a-f]{7,40}", build):
-        parser.error("Invalid release manifest")
-    image = (args.manifest.parent / f"outpost-{build}-{arch}.tar.gz").read_bytes()
-    if hashlib.sha256(image).hexdigest() != digest:
-        parser.error(f"Checksum mismatch for {arch}")
+for arch, build, _ in records:
+    image = images[arch]
     dest = args.dest / f"outpost-homebrew-{version}-{arch}.tar.gz"
     with dest.open("wb") as raw, gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0, compresslevel=1) as stream, tarfile.open(fileobj=stream, mode="w") as archive:
         for name, body in {
@@ -82,3 +111,6 @@ for line in rows:
   EOS
 end
 ''')
+
+files = {f"outpost-homebrew-{version}-{arch}.tar.gz": digest for arch, digest in hashes.items()}
+(args.dest / "homebrew.json").write_text(json.dumps(files, sort_keys=True, indent=2) + "\n")

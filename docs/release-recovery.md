@@ -22,7 +22,19 @@ separate update paths. A channel check does not start an update.
    obtained over HTTPS. Updates verify the signed manifest with the installed
    public key, then verify the archive digest before loading the image.
 
-## Failed upgrades
+## Homebrew upgrades
+
+Use `brew upgrade outpost` on the original local Docker engine. The cask
+removes the panel before replacing it. It leaves game containers running and
+stores configuration and database snapshots under
+`~/.local/share/gaksch-outpost`. On a failed health check, the installer
+attempts to restore the stopped database and restart the prior image.
+Check `outpost-ctl status` and verify the dashboard before continuing.
+If recovery fails, keep the snapshots, failed database and previous image
+together and investigate the installer output. The manual rollback commands
+below apply to the standalone shell installation.
+
+## Failed shell installer upgrades
 
 The controller stops the panel service to take a consistent SQLite snapshot.
 It leaves game services alone. A failed snapshot attempts to resume the old
@@ -74,3 +86,20 @@ and Docker emulation if required. This exercises a new data directory on each
 architecture without mounting the Docker socket. Run the disposable S3 test
 only against a dedicated loopback fixture with the test bucket and credentials.
 Neither Git tags nor CI publish this candidate.
+
+## Building the Homebrew release
+
+After packaging the signed preview, run
+`python3 scripts/package-homebrew.py bin/candidate/preview.txt bin/cask`.
+The builder checks the detached signature, both image hashes and the shared
+build ID before creating any output. Use a new output directory each time.
+The explicit `--version` option is for unsigned local test manifests and
+legacy archives. It cannot override a signed preview header.
+
+Check the generated `outpost.rb` against the tap's `Casks/outpost.rb` and
+stage both archives plus `homebrew.json` under the site's `public/downloads`.
+Keep the archives out of Git. Verify the download set and confirm that all
+four cask checksum entries match the two archives. Run
+`python3 scripts/test-homebrew-package.py` for offline regression checks.
+For a Docker rehearsal, follow the fixture requirements at the top of
+`scripts/test-homebrew.sh` with a disposable Homebrew prefix and engine.
