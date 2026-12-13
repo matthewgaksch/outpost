@@ -1,7 +1,11 @@
 package auth
 
 import (
+	"bytes"
+	"encoding/base64"
+	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -183,5 +187,42 @@ func TestSecretEncryptionAtRest(t *testing.T) {
 	legacy, err := DecryptSecret(key, "legacy-plaintext-secret")
 	if err != nil || legacy != "legacy-plaintext-secret" {
 		t.Fatalf("expected legacy plaintext passthrough, got %q err=%v", legacy, err)
+	}
+}
+
+func TestRateLimiterKeepsCountingWhenFull(t *testing.T) {
+	rl := NewRateLimiter(2, time.Minute)
+	for i := 0; i < maxRateLimitKeys; i++ {
+		rl.RecordFailure(fmt.Sprintf("ip:filler-%d", i))
+	}
+	for i := 0; i < 2; i++ {
+		rl.RecordFailure("acct:victim")
+	}
+	if rl.Allow("acct:victim") {
+		t.Fatal("a full limiter must still block a key that reached its limit")
+	}
+	if len(rl.records) > maxRateLimitKeys {
+		t.Fatalf("limiter grew past its cap: %d", len(rl.records))
+	}
+}
+
+func TestSecretEncryptionUsesSeparateKeyAndReadsV1(t *testing.T) {
+	key := []byte("0123456789abcdef0123456789abcdef")
+	enc, err := EncryptSecret(key, "s3-secret")
+	if err != nil || !strings.HasPrefix(enc, encPrefixV2) {
+		t.Fatalf("expected v2 ciphertext, got %q (err=%v)", enc, err)
+	}
+	// Build a v1 value the way earlier releases did, with SHA-256(key).
+	gcm, err := newGCM(deriveSecretKeyV1(key))
+	if err != nil {
+		t.Fatal(err)
+	}
+	nonce := make([]byte, gcm.NonceSize())
+	v1 := encPrefixV1 + base64.StdEncoding.EncodeToString(gcm.Seal(nonce, nonce, []byte("old-secret"), nil))
+	if dec, err := DecryptSecret(key, v1); err != nil || dec != "old-secret" {
+		t.Fatalf("v1 value no longer decrypts: %q %v", dec, err)
+	}
+	if bytes.Equal(deriveSecretKeyV1(key), deriveSecretKeyV2(key)) {
+		t.Fatal("v2 key must differ from v1")
 	}
 }

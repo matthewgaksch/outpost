@@ -148,9 +148,19 @@ func (m *Manager) createBody(ctx context.Context, srv *models.Server, name, note
 	// Write the gzip aside and rename it into place only after it is closed,
 	// so a download of the final path cannot observe a partial archive.
 	partial := archivePath + ".partial"
-	size, sum, err := archiveServerDir(ctx, serverDir, partial)
+	size, sum, skipped, err := archiveServerDir(ctx, serverDir, partial)
 	if err != nil {
 		return fail(err)
+	}
+	if note := skippedSymlinksNote(skipped); note != "" {
+		if b.Notes != "" {
+			b.Notes += "\n"
+		}
+		b.Notes += note
+		if err := m.db.UpdateBackupNotes(b.ID, b.Notes); err != nil {
+			_ = os.Remove(partial)
+			return fail(err)
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		_ = os.Remove(partial)
@@ -571,13 +581,35 @@ func (m *Manager) deleteBody(ctx context.Context, serverID, backupID string) err
 	return errors.Join(errs...)
 }
 
-func archiveServerDir(ctx context.Context, srcDir, destArchive string) (int64, string, error) {
+// skippedSymlinksNote describes symlinks left out of a backup, for its notes.
+func skippedSymlinksNote(paths []string) string {
+	if len(paths) == 0 {
+		return ""
+	}
+	const maxListed = 10
+	listed := paths
+	if len(listed) > maxListed {
+		listed = listed[:maxListed]
+	}
+	note := fmt.Sprintf("Skipped %d symbolic link(s): %s", len(paths), strings.Join(listed, ", "))
+	if len(paths) > maxListed {
+		note += fmt.Sprintf(" and %d more", len(paths)-maxListed)
+	}
+	return note
+}
+
+// archiveServerDir writes srcDir to destArchive as .tar.gz. Symbolic links are
+// not archived: a game or mod may create them, and following one could copy
+// data from outside the server. They are returned so the backup can record
+// what was left out, instead of failing the whole backup.
+func archiveServerDir(ctx context.Context, srcDir, destArchive string) (int64, string, []string, error) {
+	var skipped []string
 	if err := os.MkdirAll(filepath.Dir(destArchive), 0o755); err != nil {
-		return 0, "", err
+		return 0, "", nil, err
 	}
 	f, err := os.OpenFile(destArchive, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
 	if err != nil {
-		return 0, "", err
+		return 0, "", nil, err
 	}
 	hasher := sha256.New()
 	mw := io.MultiWriter(f, hasher)
@@ -591,12 +623,13 @@ func archiveServerDir(ctx context.Context, srcDir, destArchive string) (int64, s
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if info.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("refusing to archive symlink %s", p)
-		}
 		rel, rerr := filepath.Rel(srcDir, p)
 		if rerr != nil || rel == "." {
 			return rerr
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			skipped = append(skipped, filepath.ToSlash(rel))
+			return nil
 		}
 		hdr, herr := tar.FileInfoHeader(info, "")
 		if herr != nil {
@@ -641,13 +674,13 @@ func archiveServerDir(ctx context.Context, srcDir, destArchive string) (int64, s
 	}
 	if err != nil {
 		_ = os.Remove(destArchive)
-		return 0, "", err
+		return 0, "", nil, err
 	}
 	stat, err := os.Stat(destArchive)
 	if err != nil {
-		return 0, "", err
+		return 0, "", nil, err
 	}
-	return stat.Size(), hex.EncodeToString(hasher.Sum(nil)), nil
+	return stat.Size(), hex.EncodeToString(hasher.Sum(nil)), skipped, nil
 }
 
 func snapshotRegular(path string) (string, int64, error) {

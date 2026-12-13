@@ -23,6 +23,12 @@ func (d *DB) CountUsers() (int, error) {
 	return count, err
 }
 
+func (d *DB) CountAdmins() (int, error) {
+	var count int
+	err := d.sql.QueryRow(`SELECT COUNT(*) FROM users WHERE role = 'admin'`).Scan(&count)
+	return count, err
+}
+
 var ErrAlreadySetup = errors.New("setup has already been completed")
 
 func (d *DB) CreateFirstUser(u *models.User) error { return d.insertUser(u, true) }
@@ -583,6 +589,11 @@ func (d *DB) UpdateBackupResult(id, status string, sizeBytes int64, sha256 strin
 		`UPDATE backups SET status = ?, size_bytes = ?, sha256 = ? WHERE id = ?`,
 		status, sizeBytes, sha256, id,
 	)
+	return err
+}
+
+func (d *DB) UpdateBackupNotes(id, notes string) error {
+	_, err := d.sql.Exec(`UPDATE backups SET notes = ? WHERE id = ?`, notes, id)
 	return err
 }
 

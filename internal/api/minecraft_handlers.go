@@ -52,12 +52,7 @@ func (s *Server) handleGetServerIcon(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	iconPath, err := files.SafeJoin(s.cfg.ServerDataDir(srv.ID), "server-icon.png")
-	if err != nil {
-		writeFileErr(w, err)
-		return
-	}
-	data, err := readFileLimited(iconPath, 1<<20)
+	data, err := files.ReadFileLimit(s.cfg.ServerDataDir(srv.ID), "server-icon.png", 1<<20)
 	if err != nil {
 		if os.IsNotExist(err) {
 			writeError(w, http.StatusNotFound, "server icon not found")
@@ -168,12 +163,7 @@ func (s *Server) handleDeleteServerIcon(w http.ResponseWriter, r *http.Request) 
 	if !ok {
 		return
 	}
-	iconPath, err := files.SafeJoin(s.cfg.ServerDataDir(srv.ID), "server-icon.png")
-	if err != nil {
-		writeFileErr(w, err)
-		return
-	}
-	if err := os.Remove(iconPath); err != nil && !os.IsNotExist(err) {
+	if err := files.Remove(s.cfg.ServerDataDir(srv.ID), "server-icon.png"); err != nil && !os.IsNotExist(err) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -522,11 +512,7 @@ func buildMinecraftPlayersPayload(dataDir string) map[string]any {
 }
 
 func readJSONSlice[T any](dataDir, rel string) []T {
-	p, err := files.SafeJoin(dataDir, rel)
-	if err != nil {
-		return []T{}
-	}
-	b, err := readFileLimited(p, 2<<20)
+	b, err := files.ReadFileLimit(dataDir, rel, 2<<20)
 	if err != nil {
 		return []T{}
 	}

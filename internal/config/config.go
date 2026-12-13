@@ -54,13 +54,13 @@ type Config struct {
 
 func Load(args []string) (*Config, error) {
 	cfg := &Config{
-		Listen:         envOrDefault("OUTPOST_LISTEN", ":8080"),
+		Listen:         envOrDefault("OUTPOST_LISTEN", "127.0.0.1:8080"),
 		DataDir:        envOrDefault("OUTPOST_DATA_DIR", "./data"),
 		HostDataDir:    os.Getenv("OUTPOST_HOST_DATA_DIR"),
 		DataVolume:     strings.TrimSpace(os.Getenv("OUTPOST_DATA_VOLUME")),
 		DockerHost:     os.Getenv("OUTPOST_DOCKER_HOST"),
 		SFTPEnabled:    envBoolOrDefault("OUTPOST_SFTP_ENABLED", true),
-		SFTPListen:     envOrDefault("OUTPOST_SFTP_LISTEN", ":2022"),
+		SFTPListen:     envOrDefault("OUTPOST_SFTP_LISTEN", "127.0.0.1:2022"),
 		SFTPHost:       os.Getenv("OUTPOST_SFTP_HOST"),
 		PublicHost:     os.Getenv("OUTPOST_PUBLIC_HOST"),
 		TrustedProxies: os.Getenv("OUTPOST_TRUSTED_PROXIES"),

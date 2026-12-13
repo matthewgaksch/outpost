@@ -9,8 +9,10 @@ import (
 
 // ParseKeyValueFile reads a key=value config file (server.properties or Terraria serverconfig.txt),
 // ignoring comments (# or //) and blank lines.
+// The file is read through os.Root, so a symlink planted by the game container
+// cannot redirect the read outside the file's directory.
 func ParseKeyValueFile(path string) (map[string]string, error) {
-	b, err := os.ReadFile(path)
+	b, err := readFileInRoot(filepath.Dir(path), filepath.Base(path), 4<<20)
 	if err != nil {
 		return nil, err
 	}
@@ -41,13 +43,22 @@ func parseKeyValue(b []byte) map[string]string {
 // WriteKeyValueFile updates existing keys in-place while preserving comments, blank lines,
 // and unknown keys. New keys are appended deterministically.
 func WriteKeyValueFile(path string, updates map[string]string, headerComment string) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	return writeKeyValueFileInRoot(filepath.Dir(path), filepath.Base(path), updates, headerComment)
+}
+
+func writeKeyValueFileInRoot(rootDir, relPath string, updates map[string]string, headerComment string) error {
+	existing, err := readFileInRoot(rootDir, relPath, 4<<20)
+	if err != nil && !os.IsNotExist(err) {
 		return err
 	}
+	content := mergeKeyValueContent(existing, err == nil, updates, headerComment)
+	return writeFileInRoot(rootDir, relPath, content, 0o644)
+}
 
+func mergeKeyValueContent(existing []byte, hasExisting bool, updates map[string]string, headerComment string) []byte {
 	var existingLines []string
-	if b, err := os.ReadFile(path); err == nil {
-		existingLines = strings.Split(strings.ReplaceAll(string(b), "\r\n", "\n"), "\n")
+	if hasExisting {
+		existingLines = strings.Split(strings.ReplaceAll(string(existing), "\r\n", "\n"), "\n")
 		// Trim trailing empty element created by trailing newline
 		if len(existingLines) > 0 && existingLines[len(existingLines)-1] == "" {
 			existingLines = existingLines[:len(existingLines)-1]
@@ -89,8 +100,7 @@ func WriteKeyValueFile(path string, updates map[string]string, headerComment str
 		outLines = append(outLines, k+"="+sanitizePropValue(updates[k]))
 	}
 
-	content := strings.Join(outLines, "\n") + "\n"
-	return atomicWriteFile(path, []byte(content), 0o644)
+	return []byte(strings.Join(outLines, "\n") + "\n")
 }
 
 func isValidPropKey(k string) bool {

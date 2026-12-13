@@ -177,3 +177,70 @@ func TestSFTPPublicKeyAuth(t *testing.T) {
 		t.Fatal("expected unregistered SSH key to be rejected")
 	}
 }
+
+func TestSessionStillAllowedTracksAccessChanges(t *testing.T) {
+	database, err := db.OpenPath(filepath.Join(t.TempDir(), "outpost.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	owner := &models.User{ID: "owner", Username: "owner", Email: "o@example.test", PasswordHash: "x", Role: models.RoleUser, TokenVersion: 1}
+	sub := &models.User{ID: "sub", Username: "sub", Email: "s@example.test", PasswordHash: "x", Role: models.RoleUser, TokenVersion: 1}
+	for _, u := range []*models.User{owner, sub} {
+		if err := database.CreateUser(u); err != nil {
+			t.Fatal(err)
+		}
+	}
+	srv := &models.Server{ID: "srv", ShortID: "abcd1234", Name: "W", Game: "terraria", Variant: "vanilla",
+		Version: "1.4.5.8", Port: 7777, Protocol: "tcp", MemoryMB: 1024, CPULimit: 1, OwnerID: owner.ID}
+	if err := database.CreateServer(srv); err != nil {
+		t.Fatal(err)
+	}
+	if err := database.SetServerPermissions(srv.ID, sub.ID, []string{auth.PermSFTP, auth.PermFilesRead, auth.PermFilesWrite}); err != nil {
+		t.Fatal(err)
+	}
+	pub, _, _ := ed25519.GenerateKey(rand.Reader)
+	sshPub, _ := ssh.NewPublicKey(pub)
+	key := &models.SSHKey{ID: "k1", UserID: sub.ID, Name: "laptop",
+		PublicKey: strings.TrimSpace(string(ssh.MarshalAuthorizedKey(sshPub))), Fingerprint: ssh.FingerprintSHA256(sshPub)}
+	if err := database.CreateSSHKey(key); err != nil {
+		t.Fatal(err)
+	}
+	ext := map[string]string{"server_id": srv.ID, "can_write": "1", "user_id": sub.ID, "token_version": "1", "key_fp": key.Fingerprint}
+	if !SessionStillAllowed(database, ext) {
+		t.Fatal("unchanged session should stay allowed")
+	}
+
+	// Losing write access ends a session that was granted write.
+	if err := database.SetServerPermissions(srv.ID, sub.ID, []string{auth.PermSFTP, auth.PermFilesRead}); err != nil {
+		t.Fatal(err)
+	}
+	if SessionStillAllowed(database, ext) {
+		t.Fatal("session kept write access after it was revoked")
+	}
+	readOnly := map[string]string{"server_id": srv.ID, "can_write": "0", "user_id": sub.ID, "token_version": "1", "key_fp": key.Fingerprint}
+	if !SessionStillAllowed(database, readOnly) {
+		t.Fatal("read-only session should stay allowed")
+	}
+
+	// Deleting the login key ends key-based sessions.
+	if err := database.DeleteSSHKey(sub.ID, key.ID); err != nil {
+		t.Fatal(err)
+	}
+	if SessionStillAllowed(database, readOnly) {
+		t.Fatal("session survived deletion of its SSH key")
+	}
+
+	// A password change (token version bump) ends password sessions.
+	pw := map[string]string{"server_id": srv.ID, "can_write": "0", "user_id": sub.ID, "token_version": "1"}
+	if !SessionStillAllowed(database, pw) {
+		t.Fatal("password session should be allowed before the change")
+	}
+	sub.TokenVersion = 2
+	if err := database.UpdateUser(sub); err != nil {
+		t.Fatal(err)
+	}
+	if SessionStillAllowed(database, pw) {
+		t.Fatal("session survived a password change")
+	}
+}

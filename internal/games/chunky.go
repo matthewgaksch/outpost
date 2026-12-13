@@ -67,7 +67,7 @@ type PregenTask struct {
 }
 
 func LoadPregenTask(dataDir string) *PregenTask {
-	data, err := os.ReadFile(filepath.Join(dataDir, pregenTaskFile))
+	data, err := readFileInRoot(dataDir, pregenTaskFile, 1<<20)
 	if err != nil {
 		return nil
 	}

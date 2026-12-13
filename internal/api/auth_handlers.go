@@ -341,6 +341,16 @@ func (s *Server) setSessionCookieAndRespond(w http.ResponseWriter, r *http.Reque
 }
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
+	// Revoke the presented session so a copied token stops working too, not
+	// only the browser cookie. API keys are revoked by deleting the key.
+	if token := requestToken(r); token != "" && !strings.HasPrefix(token, "opk_") {
+		if claims, err := auth.ParseToken(s.cfg.JWTSecret, token); err == nil && claims.ID != "" && claims.ExpiresAt != nil {
+			if err := s.db.RevokeSession(claims.ID, claims.UserID, claims.ExpiresAt.Time); err != nil {
+				writeError(w, http.StatusInternalServerError, "failed to sign out session")
+				return
+			}
+		}
+	}
 	http.SetCookie(w, &http.Cookie{
 		Name:     auth.SessionCookieName,
 		Value:    "",
@@ -495,8 +505,21 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 	if strings.TrimSpace(req.Email) != "" {
 		u.Email = strings.TrimSpace(req.Email)
 	}
+	s.usersMu.Lock()
+	defer s.usersMu.Unlock()
 	if req.Role == models.RoleAdmin || req.Role == models.RoleUser {
 		if u.Role != req.Role {
+			if u.Role == models.RoleAdmin {
+				admins, err := s.db.CountAdmins()
+				if err != nil {
+					writeError(w, http.StatusInternalServerError, err.Error())
+					return
+				}
+				if admins <= 1 {
+					writeError(w, http.StatusBadRequest, "cannot remove the last administrator")
+					return
+				}
+			}
 			u.Role = req.Role
 			u.TokenVersion++
 		}
@@ -524,6 +547,14 @@ func (s *Server) handleDeleteUser(w http.ResponseWriter, r *http.Request) {
 	if current.ID == id {
 		writeError(w, http.StatusBadRequest, "cannot delete your own account")
 		return
+	}
+	s.usersMu.Lock()
+	defer s.usersMu.Unlock()
+	if target, err := s.db.GetUserByID(id); err == nil && target.Role == models.RoleAdmin {
+		if admins, err := s.db.CountAdmins(); err != nil || admins <= 1 {
+			writeError(w, http.StatusBadRequest, "cannot remove the last administrator")
+			return
+		}
 	}
 	if err := s.db.DeleteUser(id); err != nil {
 		if errors.Is(err, db.ErrNotFound) {

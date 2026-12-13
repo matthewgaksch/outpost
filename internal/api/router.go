@@ -46,6 +46,7 @@ type Server struct {
 	publicStartMu      sync.Mutex
 	publicLastStart    map[string]time.Time
 	setupMu            sync.Mutex
+	usersMu            sync.Mutex // serializes role changes and deletions that affect the admin count
 	portsMu            sync.Mutex
 	diskMu             sync.Mutex
 	diskCache          map[string]diskSizeEntry
@@ -81,7 +82,54 @@ func NewServer(
 }
 
 func (s *Server) Handler() http.Handler {
-	return recoverMiddleware(securityHeadersMiddleware(s.csrfOriginMiddleware(s.mux)))
+	return recoverMiddleware(bodyDeadlineMiddleware(securityHeadersMiddleware(s.csrfOriginMiddleware(s.mux))))
+}
+
+const (
+	requestBodyTimeout = 60 * time.Second
+	uploadBodyTimeout  = 30 * time.Minute
+)
+
+// bodyDeadlineMiddleware bounds how long a client may take to send a request
+// body, so slow or stalled clients cannot hold connections open indefinitely.
+// The deadline is cleared as soon as the body has been read: net/http reuses
+// the connection read deadline for its disconnect detection, and leaving it
+// set would cancel long-running handlers. Requests without a body rely on
+// ReadHeaderTimeout. File uploads get a longer allowance, and WebSocket
+// connections manage their own deadlines after the upgrade.
+func bodyDeadlineMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Body != nil && r.Body != http.NoBody && r.ContentLength != 0 && !strings.HasPrefix(r.URL.Path, "/ws/") {
+			timeout := requestBodyTimeout
+			if strings.HasSuffix(r.URL.Path, "/files/upload") {
+				timeout = uploadBodyTimeout
+			}
+			rc := http.NewResponseController(w)
+			if rc.SetReadDeadline(time.Now().Add(timeout)) == nil {
+				r.Body = &deadlineBody{ReadCloser: r.Body, clear: func() { _ = rc.SetReadDeadline(time.Time{}) }}
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+type deadlineBody struct {
+	io.ReadCloser
+	once  sync.Once
+	clear func()
+}
+
+func (b *deadlineBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if err != nil {
+		b.once.Do(b.clear)
+	}
+	return n, err
+}
+
+func (b *deadlineBody) Close() error {
+	b.once.Do(b.clear)
+	return b.ReadCloser.Close()
 }
 
 func (s *Server) registerRoutes() {
@@ -226,6 +274,7 @@ const (
 	userCtxKey      ctxKey = "outpost_user"
 	apiScopesCtxKey ctxKey = "outpost_api_scopes"
 	apiKeyIDCtxKey  ctxKey = "outpost_api_key_id"
+	sessionIDCtxKey ctxKey = "outpost_session_id"
 )
 
 func userFromCtx(ctx context.Context) *models.User {
@@ -238,56 +287,77 @@ func apiScopesFromCtx(ctx context.Context) ([]string, bool) {
 	return sc, ok
 }
 
-func (s *Server) authenticateRequest(r *http.Request) (*models.User, []string, string, error) {
-	var token string
+// requestToken returns the bearer token, or the session cookie when there is none.
+func requestToken(r *http.Request) string {
 	if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer ") {
-		token = strings.TrimSpace(strings.TrimPrefix(h, "Bearer "))
-	}
-	if token == "" {
-		if c, err := r.Cookie(auth.SessionCookieName); err == nil {
-			token = c.Value
+		if token := strings.TrimSpace(strings.TrimPrefix(h, "Bearer ")); token != "" {
+			return token
 		}
 	}
+	if c, err := r.Cookie(auth.SessionCookieName); err == nil {
+		return c.Value
+	}
+	return ""
+}
+
+func (s *Server) authenticateRequest(r *http.Request) (*models.User, []string, string, error) {
+	u, scopes, apiKeyID, _, err := s.authenticateRequestSession(r)
+	return u, scopes, apiKeyID, err
+}
+
+// authenticateRequestSession also returns the session token ID (JWT jti), which
+// is empty for API keys and for tokens issued before sessions carried one.
+func (s *Server) authenticateRequestSession(r *http.Request) (*models.User, []string, string, string, error) {
+	token := requestToken(r)
 	if token == "" {
-		return nil, nil, "", errors.New("missing authentication")
+		return nil, nil, "", "", errors.New("missing authentication")
 	}
 
 	if strings.HasPrefix(token, "opk_") {
 		keyHash := auth.HashAPIKey(token)
 		ak, err := s.db.GetAPIKeyByHash(keyHash)
 		if err != nil {
-			return nil, nil, "", errors.New("invalid API key")
+			return nil, nil, "", "", errors.New("invalid API key")
 		}
 		u, err := s.db.GetUserByID(ak.UserID)
 		if err != nil {
-			return nil, nil, "", err
+			return nil, nil, "", "", err
 		}
 		go func(id string) { _ = s.db.TouchAPIKeyLastUsed(id) }(ak.ID)
 		scopes := auth.SanitizeAPIScopes(ak.Scopes, u.Role == models.RoleAdmin)
-		return u, scopes, ak.ID, nil
+		return u, scopes, ak.ID, "", nil
 	}
 
 	claims, err := auth.ParseToken(s.cfg.JWTSecret, token)
 	if err != nil {
-		return nil, nil, "", err
+		return nil, nil, "", "", err
 	}
 	u, err := s.db.GetUserByID(claims.UserID)
 	if err != nil {
-		return nil, nil, "", err
+		return nil, nil, "", "", err
 	}
 	tv := u.TokenVersion
 	if tv <= 0 {
 		tv = 1
 	}
 	if claims.TokenVersion != tv {
-		return nil, nil, "", errors.New("session revoked")
+		return nil, nil, "", "", errors.New("session revoked")
 	}
-	return u, nil, "", nil
+	if claims.ID != "" {
+		revoked, err := s.db.IsSessionRevoked(claims.ID)
+		if err != nil {
+			return nil, nil, "", "", err
+		}
+		if revoked {
+			return nil, nil, "", "", errors.New("session signed out")
+		}
+	}
+	return u, nil, "", claims.ID, nil
 }
 
 func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		u, scopes, apiKeyID, err := s.authenticateRequest(r)
+		u, scopes, apiKeyID, sessionID, err := s.authenticateRequestSession(r)
 		if err != nil {
 			writeError(w, http.StatusUnauthorized, "authentication required")
 			return
@@ -308,6 +378,9 @@ func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 		}
 		if apiKeyID != "" {
 			ctx = context.WithValue(ctx, apiKeyIDCtxKey, apiKeyID)
+		}
+		if sessionID != "" {
+			ctx = context.WithValue(ctx, sessionIDCtxKey, sessionID)
 		}
 		next(w, r.WithContext(ctx))
 	}

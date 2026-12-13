@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"log"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -264,7 +263,7 @@ func (s *Service) ApplyUpdateUnderLock(ctx context.Context, srv *models.Server) 
 	}
 	hostDataDir := s.cfg.HostServerDataDir(srv.ID)
 	if games.IsSteamCMDGame(srv.Game) {
-		_ = os.WriteFile(filepath.Join(dataDir, games.SteamForceUpdateSentinel), []byte("1"), 0o644)
+		_ = games.WriteSteamForceUpdateSentinel(dataDir)
 	}
 	srv.InstalledBuild = ""
 
