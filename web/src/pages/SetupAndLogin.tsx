@@ -27,7 +27,7 @@ export function SetupPage({ onAuthenticated }: { onAuthenticated: (user: User) =
 
   return (
     <div className="min-h-screen flex items-center justify-center p-4 sm:p-6 bg-[#111113]">
-      <div className="w-full max-w-md bg-[#18181b] border border-white/[0.08] rounded-2xl p-6 sm:p-8 shadow-2xl">
+      <div className="w-full max-w-md bg-[#18181b] border border-white/[0.08] rounded-2xl p-6 sm:p-8 shadow-2xl motion-pop-in">
         <div className="flex items-center gap-3 mb-6">
           <OutpostLogo className="w-9 h-9" />
           <div>
@@ -135,7 +135,7 @@ export function LoginPage({ onAuthenticated }: { onAuthenticated: (user: User) =
 
   return (
     <div className="min-h-screen flex items-center justify-center p-4 sm:p-6 bg-[#111113]">
-      <div className="w-full max-w-md bg-[#18181b] border border-white/[0.08] rounded-2xl p-6 sm:p-8 shadow-2xl">
+      <div className="w-full max-w-md bg-[#18181b] border border-white/[0.08] rounded-2xl p-6 sm:p-8 shadow-2xl motion-pop-in">
         <div className="flex items-center gap-3 mb-7">
           <OutpostLogo className="w-9 h-9" />
           <div>

@@ -141,7 +141,7 @@ export function DashboardPage({
               <div
                 key={srv.id}
                 onClick={() => onSelectServer(srv.id)}
-                className="group bg-[#18181b] hover:bg-[#1f1f24] border border-white/[0.08] hover:border-blue-500/40 rounded-2xl p-4 sm:p-5 cursor-pointer transition flex flex-col justify-between gap-4"
+                className="group bg-[#18181b] hover:bg-[#1f1f24] border border-white/[0.08] hover:border-blue-500/40 rounded-2xl p-4 sm:p-5 cursor-pointer transition duration-200 ease-out hover:-translate-y-0.5 hover:shadow-lg hover:shadow-black/30 flex flex-col justify-between gap-4"
               >
                 <div className="space-y-3">
                   <div className="flex items-center justify-between gap-2.5">

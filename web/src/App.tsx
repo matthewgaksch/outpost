@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { api, ApiError, setUnauthorizedHandler } from './api';
 import type { GameMetadata, Server, SystemInfo, User } from './types';
-import { OutpostLogo, ToastContainer, type ToastItem } from './components/ui';
+import { OutpostLogo, ToastContainer, usePresence, type ToastItem } from './components/ui';
 import { LoginPage, SetupPage } from './pages/SetupAndLogin';
 import { DashboardPage } from './pages/DashboardPage';
 import { CreateServerPage } from './pages/CreateServerPage';
@@ -69,6 +69,7 @@ export function App() {
   const [bootError, setBootError] = useState('');
   const [bootAttempt, setBootAttempt] = useState(0);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const mobileNav = usePresence(mobileNavOpen, 180);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const toastSeq = useRef(0);
   const sessionEpoch = useRef(0);
@@ -431,14 +432,16 @@ export function App() {
       </header>
 
       {/* Mobile / Tablet Slide-over Drawer */}
-      {mobileNavOpen && (
-        <div className="fixed inset-0 z-40 lg:hidden flex">
+      {mobileNav.mounted && (
+        <div className={`fixed inset-0 z-40 lg:hidden flex ${mobileNav.closing ? 'pointer-events-none' : ''}`}>
           <div
             onClick={() => setMobileNavOpen(false)}
-            className="fixed inset-0 bg-black/65 backdrop-blur-xs"
+            className={`fixed inset-0 bg-black/65 backdrop-blur-xs ${mobileNav.closing ? 'motion-overlay-out' : 'motion-overlay-in'}`}
             aria-hidden="true"
           />
-          <aside className="relative z-10 w-72 max-w-[85vw] h-full bg-[#161618] border-r border-white/[0.08] flex flex-col justify-between shadow-2xl">
+          <aside className={`relative z-10 w-72 max-w-[85vw] h-full bg-[#161618] border-r border-white/[0.08] flex flex-col justify-between shadow-2xl ${
+            mobileNav.closing ? 'motion-drawer-out' : 'motion-drawer-in'
+          }`}>
             {renderSidebarContent(true)}
           </aside>
         </div>
@@ -451,6 +454,7 @@ export function App() {
 
       {/* Main Content */}
       <main className="flex-1 min-w-0 p-4 sm:p-6 lg:p-8 max-w-7xl w-full mx-auto">
+        <div key={view.name === 'server' ? `server:${view.id}` : view.name} className="motion-page-in">
         {(view.name === 'dashboard' ||
           (view.name === 'create' && user.role !== 'admin') ||
           (view.name === 'users' && user.role !== 'admin')) && (
@@ -502,6 +506,7 @@ export function App() {
         {view.name === 'settings' && (
           <SettingsPage systemInfo={systemInfo} user={user} onUserUpdated={setUser} notify={notify} />
         )}
+        </div>
       </main>
 
       <ToastContainer toasts={toasts} onDismiss={(id) => setToasts((p) => p.filter((t) => t.id !== id))} />

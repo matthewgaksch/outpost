@@ -22,3 +22,118 @@
     background: #3f3f46;
   }
 }
+
+/* ── Motion ────────────────────────────────────────────────────────────
+   Subtle, consistent animations (120–250 ms, ease-out). Every animation uses
+   fill-mode "backwards" or "both" only where needed so no transform lingers
+   on a container after it settles (a lingering transform would change how
+   fixed-position children such as dialogs are placed). */
+@layer base {
+  :root {
+    --motion-fast: 120ms;
+    --motion-base: 180ms;
+    --motion-slow: 240ms;
+    --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+    --ease-in: cubic-bezier(0.4, 0, 1, 1);
+  }
+
+  /* Hover and press feedback for interactive controls. Tailwind's own
+     transition utilities (in the utilities layer) still take precedence. */
+  button,
+  a,
+  summary,
+  [role='button'] {
+    transition-property: color, background-color, border-color, opacity, box-shadow, transform;
+    transition-duration: var(--motion-fast);
+    transition-timing-function: ease-out;
+  }
+  button:not(:disabled):active,
+  [role='button']:active {
+    transform: scale(0.97);
+  }
+  input,
+  select,
+  textarea {
+    transition-property: border-color, background-color, box-shadow;
+    transition-duration: var(--motion-fast);
+    transition-timing-function: ease-out;
+  }
+}
+
+@keyframes outpost-fade-in-up {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes outpost-fade-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+@keyframes outpost-fade-out {
+  from { opacity: 1; }
+  to { opacity: 0; }
+}
+@keyframes outpost-scale-in {
+  from { opacity: 0; transform: translateY(4px) scale(0.97); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes outpost-scale-out {
+  from { opacity: 1; transform: none; }
+  to { opacity: 0; transform: translateY(4px) scale(0.97); }
+}
+@keyframes outpost-slide-in-left {
+  from { transform: translateX(-100%); }
+  to { transform: none; }
+}
+@keyframes outpost-slide-out-left {
+  from { transform: none; }
+  to { transform: translateX(-100%); }
+}
+@keyframes outpost-toast-in {
+  from { opacity: 0; transform: translateY(8px) scale(0.98); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes outpost-toast-out {
+  from { opacity: 1; transform: none; }
+  to { opacity: 0; transform: translateX(12px); }
+}
+
+@layer components {
+  /* Page / route content */
+  .motion-page-in { animation: outpost-fade-in-up var(--motion-slow) var(--ease-out) backwards; }
+  /* Server tab panels, wizard steps */
+  .motion-tab-in { animation: outpost-fade-in-up var(--motion-base) var(--ease-out) backwards; }
+  /* Dialog / menu backdrops */
+  .motion-overlay-in { animation: outpost-fade-in var(--motion-base) ease-out backwards; }
+  .motion-overlay-out { animation: outpost-fade-out var(--motion-fast) var(--ease-in) forwards; }
+  /* Dialogs, popovers */
+  .motion-pop-in { animation: outpost-scale-in var(--motion-base) var(--ease-out) backwards; }
+  .motion-pop-out { animation: outpost-scale-out var(--motion-fast) var(--ease-in) forwards; }
+  /* Side drawer */
+  .motion-drawer-in { animation: outpost-slide-in-left var(--motion-slow) var(--ease-out) backwards; }
+  .motion-drawer-out { animation: outpost-slide-out-left var(--motion-base) var(--ease-in) forwards; }
+  /* Toasts */
+  .motion-toast-in { animation: outpost-toast-in var(--motion-base) var(--ease-out) backwards; }
+  .motion-toast-out { animation: outpost-toast-out var(--motion-fast) var(--ease-in) forwards; }
+}
+
+/* Respect reduced-motion: our enter/exit motion becomes near-instant and
+   transitions/press feedback stop moving. Loading spinners and status pulses
+   (animate-spin / animate-pulse) are left alone because they carry meaning. */
+@media (prefers-reduced-motion: reduce) {
+  [class*='motion-'] {
+    animation-duration: 1ms !important;
+  }
+  *,
+  *::before,
+  *::after {
+    transition-duration: 1ms !important;
+    scroll-behavior: auto !important;
+  }
+  button:not(:disabled):active,
+  [role='button']:active {
+    transform: none !important;
+  }
+  .hover\:-translate-y-0\.5:hover {
+    translate: none !important;
+  }
+}

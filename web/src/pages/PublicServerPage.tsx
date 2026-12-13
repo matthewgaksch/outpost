@@ -263,7 +263,7 @@ export function PublicServerPage({ slug }: { slug: string }) {
   return (
     <div className="min-h-screen bg-[#111113] text-white flex flex-col">
       {brandBar()}
-      <div className="flex-1 max-w-4xl w-full mx-auto px-4 py-7 sm:py-9 space-y-6">
+      <div className="flex-1 max-w-4xl w-full mx-auto px-4 py-7 sm:py-9 space-y-6 motion-page-in">
         {loadError && (
           <div className="rounded-2xl px-4 py-3 border border-red-500/30 bg-red-500/10 text-xs text-red-200">
             {loadError}
