@@ -30,6 +30,9 @@
 - Pages, server tabs, dialogs, toasts and the mobile menu animate subtly.
   Reduced-motion settings turn the movement off.
 - CI rejects Go files that are not formatted with gofmt.
+- Version tags publish the panel image to ghcr.io for amd64 and arm64 as
+  `v<version>` and `latest`. The Dockerfile cross-compiles instead of
+  emulating the build.
 - File manager, SFTP, URL pulls, plugin installs and game configuration
   changes can no longer follow symbolic links out of a server's directory.
 - Signing out revokes that session's token. Sessions created before this
