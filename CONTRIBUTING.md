@@ -12,6 +12,7 @@ before running Go tests because the binary embeds the generated UI.
 ```sh
 make build
 (cd web && pnpm test)
+test -z "$(gofmt -l cmd internal web/embed.go)"
 go vet ./...
 go test -race -count=1 ./...
 sh -n scripts/install.sh && sh -n scripts/uninstall.sh
@@ -40,6 +41,10 @@ commit before pushing. Deleting a file later does not erase earlier commits.
 Report security issues privately using [SECURITY.md](SECURITY.md).
 
 ## Release review
+
+The website serves its own copies of `scripts/install.sh` and `scripts/uninstall.sh`.
+The maintainer refreshes them when a release changes either script, so contributors
+only need to change the files in this repository.
 
 Build from a clean checkout and run `python3 scripts/third-party.py` after
 the UI build to review the dependency notices. The release workflow includes

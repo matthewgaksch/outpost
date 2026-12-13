@@ -7,13 +7,13 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/matthewgaksch/outpost/internal/auth"
 	"github.com/matthewgaksch/outpost/internal/backups"
 	"github.com/matthewgaksch/outpost/internal/db"
 	"github.com/matthewgaksch/outpost/internal/docker"
 	"github.com/matthewgaksch/outpost/internal/models"
 	"github.com/matthewgaksch/outpost/internal/updater"
-	"github.com/google/uuid"
 	"github.com/robfig/cron/v3"
 )
 
