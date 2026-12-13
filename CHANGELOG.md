@@ -1,7 +1,9 @@
 # Changelog
 
-## 1.0.0-rc.2 (in development)
+## 1.0.0-rc.2
 
+- Native Linux installs and self-updates use amd64 and arm64 binaries
+  with SHA-256 checksums from the latest GitHub release.
 - The Homebrew cask installs and updates the Docker panel on macOS and Linux.
   Upgrades preserve ports, snapshot the database and leave games running.
   Homebrew removal keeps data for reinstallation on the same Docker engine.
