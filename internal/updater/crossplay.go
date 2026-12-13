@@ -17,7 +17,7 @@ func (s *Service) UpdateCrossplayPlugins(srv *models.Server) (games.CrossplayRel
 	}
 	platform, ok := games.CrossplayPlatform(srv.Variant)
 	if !ok {
-		return games.CrossplayReleases{}, fmt.Errorf("Bedrock cross-play requires Paper, Purpur, or Fabric (not %s)", srv.Variant)
+		return games.CrossplayReleases{}, fmt.Errorf("Bedrock cross-play requires Paper, Purpur, Fabric, or Velocity (not %s)", srv.Variant)
 	}
 	var releases games.CrossplayReleases
 	err := s.runtime.WithServerLock(srv.ID, func() error {
@@ -72,7 +72,13 @@ func (s *Service) activateCrossplayPlugins(ctx context.Context, srv *models.Serv
 		return err
 	}
 	if !running {
-		return games.ActivateCrossplayPlugins(dataDir, staging, nil)
+		if err := games.ActivateCrossplayPlugins(dataDir, staging, nil); err != nil {
+			return err
+		}
+		if srv.Game == "velocity" {
+			return games.SyncVelocityCrossplayPlugins(dataDir)
+		}
+		return nil
 	}
 	if err := s.runtime.StartWithStagedCrossplayLocked(ctx, srv, staging); err != nil {
 		return errors.Join(err, s.runtime.StartLocked(ctx, srv))

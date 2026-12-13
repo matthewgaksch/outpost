@@ -22,18 +22,22 @@ type MockContainer struct {
 }
 
 type MockEngine struct {
-	mu                sync.Mutex
-	PingErr           error
-	StopLeavesRunning bool
-	Containers        map[string]*MockContainer
-	Images            map[string]bool
-	Seq               int
+	mu                   sync.Mutex
+	PingErr              error
+	StopLeavesRunning    bool
+	Containers           map[string]*MockContainer
+	Images               map[string]bool
+	Networks             map[string]bool
+	NetworkLabels        map[string]map[string]string
+	RestartPolicyUpdates []string
+	Seq                  int
 }
 
 func NewMockEngine() *MockEngine {
 	return &MockEngine{
 		Containers: make(map[string]*MockContainer),
-		Images:     map[string]bool{"eclipse-temurin:21-jre": true, "itzg/minecraft-bedrock-server:latest": true, "debian:bookworm-slim": true},
+		Images:     map[string]bool{"eclipse-temurin:21-jre": true, "eclipse-temurin:25-jre": true, "itzg/minecraft-bedrock-server:latest": true, "debian:bookworm-slim": true},
+		Networks:   make(map[string]bool),
 	}
 }
 
@@ -66,6 +70,64 @@ func (m *MockEngine) PullImage(ctx context.Context, ref string, onProgress func(
 	m.mu.Unlock()
 	if onProgress != nil {
 		onProgress("[MockDocker] Pulled " + ref)
+	}
+	return nil
+}
+
+func (m *MockEngine) EnsureNetwork(ctx context.Context, name string, labels map[string]string) error {
+	if strings.TrimSpace(name) == "" {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.Networks == nil {
+		m.Networks = make(map[string]bool)
+	}
+	if m.NetworkLabels == nil {
+		m.NetworkLabels = make(map[string]map[string]string)
+	}
+	m.Networks[name] = true
+	m.NetworkLabels[name] = networkLabels(labels)
+	return nil
+}
+
+func (m *MockEngine) ListNetworks(ctx context.Context, label string) ([]string, error) {
+	key, val, _ := strings.Cut(label, "=")
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []string
+	for name := range m.Networks {
+		if m.NetworkLabels[name][key] == val {
+			out = append(out, name)
+		}
+	}
+	return out, nil
+}
+
+func (m *MockEngine) RemoveNetwork(ctx context.Context, name string) error {
+	if strings.TrimSpace(name) == "" {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.Networks, name)
+	delete(m.NetworkLabels, name)
+	return nil
+}
+
+func (m *MockEngine) UpdateContainerRestartPolicy(ctx context.Context, id, policy string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.RestartPolicyUpdates = append(m.RestartPolicyUpdates, id+"="+policy)
+	if c, ok := m.Containers[id]; ok {
+		c.Spec.RestartPolicy = policy
+		return nil
+	}
+	for _, c := range m.Containers {
+		if c.Name == id {
+			c.Spec.RestartPolicy = policy
+			return nil
+		}
 	}
 	return nil
 }
@@ -190,12 +252,13 @@ func (m *MockEngine) AttachContainer(ctx context.Context, id string) (net.Conn, 
 		sc := bufio.NewScanner(serverConn)
 		for sc.Scan() {
 			txt := sc.Text()
-			if txt == "stop" || txt == "exit" {
+			if txt == "stop" || txt == "exit" || txt == "end" {
 				_, _ = serverConn.Write([]byte("Stopping server...\n"))
-				_ = serverConn.Close()
 				m.mu.Lock()
-				c.Running = false
+				// Docker restarts unless-stopped containers automatically even on clean exit (0).
+				c.Running = c.Spec.RestartPolicy == "unless-stopped"
 				m.mu.Unlock()
+				_ = serverConn.Close()
 				return
 			}
 			_, _ = serverConn.Write([]byte("Executed: " + txt + "\n"))

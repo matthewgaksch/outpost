@@ -35,11 +35,16 @@ func (d *DB) Migrate() error {
 			protocol TEXT NOT NULL DEFAULT 'tcp',
 			extra_ports_json TEXT NOT NULL DEFAULT '[]',
 			geyser_port INTEGER NOT NULL DEFAULT 0,
+			proxy_id TEXT NOT NULL DEFAULT '',
+			proxy_secret TEXT NOT NULL DEFAULT '',
+			bind_loopback INTEGER NOT NULL DEFAULT 0,
 			memory_mb INTEGER NOT NULL DEFAULT 2048,
+			memory_overhead_mb INTEGER NOT NULL DEFAULT 0,
 			cpu_limit REAL NOT NULL DEFAULT 2.0,
 			max_backups INTEGER NOT NULL DEFAULT 0,
 			java_version TEXT NOT NULL DEFAULT '',
 			extra_args TEXT NOT NULL DEFAULT '',
+			restart_policy TEXT NOT NULL DEFAULT '',
 			env_json TEXT NOT NULL DEFAULT '{}',
 			container_id TEXT NOT NULL DEFAULT '',
 			status TEXT NOT NULL DEFAULT 'offline',
@@ -165,6 +170,28 @@ func (d *DB) Migrate() error {
 			server_id TEXT PRIMARY KEY,
 			FOREIGN KEY (server_id) REFERENCES servers(id) ON DELETE CASCADE
 		);`,
+		`CREATE TABLE IF NOT EXISTS proxy_routes (
+			id TEXT PRIMARY KEY,
+			proxy_id TEXT NOT NULL,
+			name TEXT NOT NULL,
+			backend_server_id TEXT NOT NULL DEFAULT '',
+			target_address TEXT NOT NULL DEFAULT '',
+			domains_json TEXT NOT NULL DEFAULT '[]',
+			is_default INTEGER NOT NULL DEFAULT 0,
+			sort_order INTEGER NOT NULL DEFAULT 0,
+			created_at DATETIME NOT NULL,
+			updated_at DATETIME NOT NULL,
+			UNIQUE(proxy_id, name),
+			FOREIGN KEY (proxy_id) REFERENCES servers(id) ON DELETE CASCADE
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_proxy_routes_proxy ON proxy_routes(proxy_id, sort_order);`,
+		`CREATE INDEX IF NOT EXISTS idx_proxy_routes_backend ON proxy_routes(backend_server_id);`,
+		`CREATE TABLE IF NOT EXISTS pending_restarts (
+			server_id TEXT PRIMARY KEY,
+			reason TEXT NOT NULL DEFAULT '',
+			marked_unix_nano INTEGER NOT NULL,
+			FOREIGN KEY (server_id) REFERENCES servers(id) ON DELETE CASCADE
+		);`,
 		`CREATE TABLE IF NOT EXISTS revoked_sessions (
 			jti TEXT PRIMARY KEY,
 			user_id TEXT NOT NULL,
@@ -191,6 +218,11 @@ func (d *DB) Migrate() error {
 		`ALTER TABLE backups ADD COLUMN remote_key TEXT NOT NULL DEFAULT '';`,
 		`ALTER TABLE backups ADD COLUMN remote_destination TEXT NOT NULL DEFAULT '';`,
 		`ALTER TABLE users ADD COLUMN totp_last_step INTEGER NOT NULL DEFAULT 0;`,
+		`ALTER TABLE servers ADD COLUMN proxy_id TEXT NOT NULL DEFAULT '';`,
+		`ALTER TABLE servers ADD COLUMN proxy_secret TEXT NOT NULL DEFAULT '';`,
+		`ALTER TABLE servers ADD COLUMN bind_loopback INTEGER NOT NULL DEFAULT 0;`,
+		`ALTER TABLE servers ADD COLUMN memory_overhead_mb INTEGER NOT NULL DEFAULT 0;`,
+		`ALTER TABLE servers ADD COLUMN restart_policy TEXT NOT NULL DEFAULT '';`,
 	}
 	for _, q := range upgrades {
 		if _, err := d.sql.Exec(q); err != nil && !isDuplicateColumn(err) {

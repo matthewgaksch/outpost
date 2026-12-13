@@ -10,6 +10,7 @@ import {
   Flame,
   Hammer,
   Mountain,
+  Network,
   Pickaxe,
   Shield,
   Sparkles,
@@ -19,6 +20,7 @@ import {
 const GAME_ICON_STYLE: Record<string, { bg: string; fg: string; Icon: React.ComponentType<{ className?: string }> }> = {
   'minecraft-java': { bg: 'bg-emerald-500/15 border-emerald-500/30', fg: 'text-emerald-300', Icon: Blocks },
   'minecraft-bedrock': { bg: 'bg-teal-500/15 border-teal-500/30', fg: 'text-teal-300', Icon: Pickaxe },
+  velocity: { bg: 'bg-cyan-500/15 border-cyan-500/30', fg: 'text-cyan-300', Icon: Network },
   terraria: { bg: 'bg-lime-500/15 border-lime-500/30', fg: 'text-lime-300', Icon: Trees },
   palworld: { bg: 'bg-sky-500/15 border-sky-500/30', fg: 'text-sky-300', Icon: Compass },
   valheim: { bg: 'bg-amber-500/15 border-amber-500/30', fg: 'text-amber-300', Icon: Shield },
@@ -33,6 +35,7 @@ const SOFTWARE_ICON_STYLE: Record<string, { bg: string; fg: string; Icon: React.
   fabric: { bg: 'bg-amber-500/15 border-amber-500/30', fg: 'text-amber-200', Icon: Feather },
   forge: { bg: 'bg-orange-500/15 border-orange-500/30', fg: 'text-orange-300', Icon: Anvil },
   bds: { bg: 'bg-teal-500/15 border-teal-500/30', fg: 'text-teal-300', Icon: Pickaxe },
+  velocity: { bg: 'bg-cyan-500/15 border-cyan-500/30', fg: 'text-cyan-300', Icon: Network },
   tshock: { bg: 'bg-lime-500/15 border-lime-500/30', fg: 'text-lime-300', Icon: Flame },
   tmodloader: { bg: 'bg-green-500/15 border-green-500/30', fg: 'text-green-300', Icon: Hammer },
 };
@@ -74,6 +77,8 @@ export function softwareRecommendation(variant: string): { label: string; tone?:
       return { label: 'Classic Modpacks', tone: 'neutral' };
     case 'vanilla':
       return { label: 'Official Unmodified', tone: 'neutral' };
+    case 'velocity':
+      return { label: 'Multi-Server Proxy', tone: 'accent' };
     default:
       return null;
   }

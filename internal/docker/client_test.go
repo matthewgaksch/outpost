@@ -5,10 +5,14 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/matthewgaksch/outpost/internal/games"
+	"github.com/matthewgaksch/outpost/internal/models"
 )
 
 func TestCreateContainerMountsOnlyTheWorldSubdirectory(t *testing.T) {
@@ -126,5 +130,179 @@ func TestRunEphemeralFailsOnNonZeroStatusCode(t *testing.T) {
 	}, nil)
 	if err == nil || !strings.Contains(err.Error(), "status code 2") {
 		t.Fatalf("expected non-zero status code error, got: %v", err)
+	}
+}
+
+func TestEnsureNetworkAndHardenedContainerSpec(t *testing.T) {
+	var createdNet string
+	var seenCreate struct {
+		HostConfig struct {
+			PortBindings  map[string][]map[string]string
+			Memory        int64
+			NetworkMode   string
+			RestartPolicy struct {
+				Name              string
+				MaximumRetryCount int
+			}
+		}
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/networks/outpost-proxy-abc1":
+			w.WriteHeader(http.StatusNotFound)
+		case r.Method == http.MethodPost && r.URL.Path == "/networks/create":
+			var body struct {
+				Name string `json:"Name"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			createdNet = body.Name
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"Id":"net-1"}`))
+		case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/containers/create"):
+			_ = json.NewDecoder(r.Body).Decode(&seenCreate)
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"Id":"c-1"}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	cli := NewHTTPClient(srv.URL)
+	if err := cli.EnsureNetwork(context.Background(), "outpost-proxy-abc1", nil); err != nil {
+		t.Fatal(err)
+	}
+	if createdNet != "outpost-proxy-abc1" {
+		t.Fatalf("expected network outpost-proxy-abc1 to be created, got %q", createdNet)
+	}
+
+	_, err := cli.CreateContainer(context.Background(), "c-1", "c-1", games.ContainerSpec{
+		Image:            "eclipse-temurin:21-jre",
+		Port:             25568,
+		Protocol:         "tcp",
+		BindAddress:      "127.0.0.1",
+		NetworkName:      "outpost-proxy-abc1",
+		MemoryMB:         4096,
+		MemoryOverheadMB: 1024,
+		RestartPolicy:    "on-failure",
+		HostDataDir:      "/data/servers/c-1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bindings := seenCreate.HostConfig.PortBindings["25568/tcp"]
+	if len(bindings) != 1 || bindings[0]["HostIp"] != "127.0.0.1" {
+		t.Fatalf("expected loopback port binding, got %+v", seenCreate.HostConfig.PortBindings)
+	}
+	wantMem := int64(4096+1024) * 1024 * 1024
+	if seenCreate.HostConfig.Memory != wantMem {
+		t.Fatalf("expected memory limit %d, got %d", wantMem, seenCreate.HostConfig.Memory)
+	}
+	if seenCreate.HostConfig.NetworkMode != "outpost-proxy-abc1" {
+		t.Fatalf("expected NetworkMode outpost-proxy-abc1, got %q", seenCreate.HostConfig.NetworkMode)
+	}
+	if seenCreate.HostConfig.RestartPolicy.Name != "on-failure" || seenCreate.HostConfig.RestartPolicy.MaximumRetryCount != 5 {
+		t.Fatalf("unexpected RestartPolicy: %+v", seenCreate.HostConfig.RestartPolicy)
+	}
+}
+
+func TestHTTPClientRemoveNetworkAndUpdateRestartPolicy(t *testing.T) {
+	var deletedNet string
+	var updatedPath string
+	var updatedPolicy string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/networks/"):
+			deletedNet = strings.TrimPrefix(r.URL.Path, "/networks/")
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/update"):
+			updatedPath = r.URL.Path
+			var body struct {
+				RestartPolicy struct {
+					Name string `json:"Name"`
+				} `json:"RestartPolicy"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			updatedPolicy = body.RestartPolicy.Name
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	cli := NewHTTPClient(srv.URL)
+	if err := cli.RemoveNetwork(context.Background(), "outpost-proxy-abc1"); err != nil {
+		t.Fatal(err)
+	}
+	if deletedNet != "outpost-proxy-abc1" {
+		t.Fatalf("expected DELETE /networks/outpost-proxy-abc1, got %q", deletedNet)
+	}
+	if err := cli.UpdateContainerRestartPolicy(context.Background(), "c-1", ""); err != nil {
+		t.Fatal(err)
+	}
+	if updatedPath != "/containers/c-1/update" || updatedPolicy != "no" {
+		t.Fatalf("unexpected update call: path=%q policy=%q", updatedPath, updatedPolicy)
+	}
+}
+
+func TestStopUnlessStoppedClearsRestartPolicyBeforeGracefulStop(t *testing.T) {
+	mgr, database, eng := newTestManager(t)
+	if err := database.CreateUser(&models.User{
+		ID: "u1", Username: "admin", Email: "a@example.test", PasswordHash: "x", Role: models.RoleAdmin,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	srv := &models.Server{
+		ID: "srv-unless", ShortID: "shortun", Name: "Proxy", Game: "velocity", Variant: "velocity",
+		Version: "4.3.1", InstalledBuild: "velocity-4.3.1-45", Port: 25565, MemoryMB: 512, CPULimit: 1,
+		RestartPolicy: "unless-stopped", OwnerID: "u1",
+	}
+	if err := database.CreateServer(srv); err != nil {
+		t.Fatal(err)
+	}
+	dataDir := mgr.cfg.ServerDataDir(srv.ID)
+	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dataDir, "server.jar"), []byte("jar"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dataDir, ".outpost-build.json"), []byte(`{"build_id":"velocity-4.3.1-45"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.Start(context.Background(), srv); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	fresh, err := database.GetServer(srv.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.Stop(context.Background(), fresh); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	if !slices.Contains(eng.RestartPolicyUpdates, fresh.ContainerID+"=") {
+		t.Fatalf("expected UpdateContainerRestartPolicy(%s, \"\") before stop, got %v", fresh.ContainerID, eng.RestartPolicyUpdates)
+	}
+	eng.mu.Lock()
+	c := eng.Containers[fresh.ContainerID]
+	running := c != nil && c.Running
+	eng.mu.Unlock()
+	if running {
+		t.Fatalf("expected container with unless-stopped to stay stopped after graceful Stop")
+	}
+
+	// Verify RemoveProxyNetwork removes bridge network from engine
+	_ = eng.EnsureNetwork(context.Background(), "outpost-proxy-shortun", nil)
+	if err := mgr.RemoveProxyNetwork(context.Background(), "shortun"); err != nil {
+		t.Fatal(err)
+	}
+	eng.mu.Lock()
+	stillExists := eng.Networks["outpost-proxy-shortun"]
+	eng.mu.Unlock()
+	if stillExists {
+		t.Fatalf("expected outpost-proxy-shortun network to be removed")
 	}
 }

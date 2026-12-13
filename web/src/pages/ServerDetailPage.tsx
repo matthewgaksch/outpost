@@ -10,23 +10,25 @@ const SoftwareTab = React.lazy(() => import('../components/tabs/ConfigAndSoftwar
 const MinecraftToolsTab = React.lazy(() => import('../components/tabs/MinecraftToolsTab').then(module => ({ default: module.MinecraftToolsTab })));
 const PlayersTab = React.lazy(() => import('../components/tabs/PlayersTab').then(module => ({ default: module.PlayersTab })));
 const PluginsModsTab = React.lazy(() => import('../components/tabs/PluginsModsTab').then(module => ({ default: module.PluginsModsTab })));
+const ProxyNetworkTab = React.lazy(() => import('../components/tabs/ProxyNetworkTab').then(module => ({ default: module.ProxyNetworkTab })));
 const PublicPageTab = React.lazy(() => import('../components/tabs/PublicPageTab').then(module => ({ default: module.PublicPageTab })));
 const BackupsTab = React.lazy(() => import('../components/tabs/BackupsAndSchedulesTabs').then(module => ({ default: module.BackupsTab })));
 const SchedulesTab = React.lazy(() => import('../components/tabs/BackupsAndSchedulesTabs').then(module => ({ default: module.SchedulesTab })));
 const AccessTab = React.lazy(() => import('../components/tabs/AccessAndSettingsTabs').then(module => ({ default: module.AccessTab })));
 const ActivityTab = React.lazy(() => import('../components/tabs/AccessAndSettingsTabs').then(module => ({ default: module.ActivityTab })));
 const ServerSettingsTab = React.lazy(() => import('../components/tabs/AccessAndSettingsTabs').then(module => ({ default: module.ServerSettingsTab })));
-import { Activity, Archive, ArrowLeft, CalendarClock, FolderOpen, Globe, Layers, Package, Settings, Sliders, Terminal, Users, Wrench } from 'lucide-react';
+import { Activity, Archive, ArrowLeft, CalendarClock, FolderOpen, Globe, Layers, Network, Package, Settings, Sliders, Terminal, Users, Wrench } from 'lucide-react';
 
-type TabID = 'console' | 'files' | 'config' | 'plugins' | 'tools' | 'players' | 'public' | 'software' | 'backups' | 'schedules' | 'access' | 'activity' | 'settings';
+type TabID = 'console' | 'network' | 'files' | 'config' | 'plugins' | 'tools' | 'players' | 'public' | 'software' | 'backups' | 'schedules' | 'access' | 'activity' | 'settings';
 
 function allowedTabIds(server: Server): TabID[] {
   const perms = server.permissions || [];
   const items: { id: TabID; ok: boolean }[] = [
     { id: 'console', ok: perms.includes('console.read') },
+    { id: 'network', ok: server.game === 'velocity' && perms.includes('settings') },
     { id: 'files', ok: perms.includes('files.read') },
     { id: 'config', ok: perms.includes('files.read') },
-    { id: 'plugins', ok: server.game === 'minecraft-java' && perms.includes('files.read') },
+    { id: 'plugins', ok: (server.game === 'minecraft-java' || server.game === 'velocity') && perms.includes('files.read') },
     { id: 'tools', ok: (server.game === 'minecraft-java' || server.game === 'minecraft-bedrock') && perms.includes('files.read') },
     { id: 'players', ok: (server.game === 'minecraft-java' || server.game === 'minecraft-bedrock') && perms.includes('files.read') },
     { id: 'public', ok: perms.includes('settings') },
@@ -223,13 +225,14 @@ export function ServerDetailPage({
 
   const allTabs: { id: TabID; label: string; icon: React.ReactNode; visible: boolean }[] = [
     { id: 'console', label: 'Console', icon: <Terminal className="w-3.5 h-3.5" />, visible: perms.includes('console.read') },
+    { id: 'network', label: 'Network', icon: <Network className="w-3.5 h-3.5" />, visible: server.game === 'velocity' && perms.includes('settings') },
     { id: 'files', label: 'Files', icon: <FolderOpen className="w-3.5 h-3.5" />, visible: perms.includes('files.read') },
     { id: 'config', label: 'Config', icon: <Sliders className="w-3.5 h-3.5" />, visible: perms.includes('files.read') },
     {
       id: 'plugins',
       label: server.variant === 'fabric' || server.variant === 'forge' ? 'Mods' : server.variant === 'vanilla' ? 'Plugins & Mods' : 'Plugins',
       icon: <Package className="w-3.5 h-3.5" />,
-      visible: server.game === 'minecraft-java' && perms.includes('files.read'),
+      visible: (server.game === 'minecraft-java' || server.game === 'velocity') && perms.includes('files.read'),
     },
     {
       id: 'tools',
@@ -318,6 +321,25 @@ export function ServerDetailPage({
               </span>
               <span className="text-xs text-neutral-600">·</span>
               <span className="text-xs font-mono text-neutral-400">{server.short_id}</span>
+              {server.restart_reason && (
+                <>
+                  <span className="text-xs text-neutral-600">·</span>
+                  <span
+                    title={server.restart_reason}
+                    className="text-[11px] px-2 py-0.5 rounded-full bg-amber-500/15 border border-amber-500/35 text-amber-200"
+                  >
+                    Restart to apply: {server.restart_reason}
+                  </span>
+                </>
+              )}
+              {server.proxy_id && (
+                <>
+                  <span className="text-xs text-neutral-600">·</span>
+                  <span className="text-[11px] px-2 py-0.5 rounded-full bg-blue-500/15 border border-blue-500/30 text-blue-300">
+                    Behind proxy: {server.proxy_name || server.proxy_id.slice(0, 8)}
+                  </span>
+                </>
+              )}
             </div>
           </div>
         </div>
@@ -354,6 +376,14 @@ export function ServerDetailPage({
           wsConnected={wsConnected}
           onSendCommand={handleSendCommand}
           onPower={handlePower}
+        />
+      )}
+      {activeTab === 'network' && (
+        <ProxyNetworkTab
+          server={server}
+          user={user}
+          onUpdated={setServer}
+          notify={notify}
         />
       )}
       {activeTab === 'files' && (

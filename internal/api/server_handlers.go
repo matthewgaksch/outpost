@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -20,15 +21,33 @@ import (
 	"github.com/matthewgaksch/outpost/internal/models"
 )
 
+// proxyLoopbackError explains why a Velocity proxy cannot be bound to 127.0.0.1:
+// it is the public entry point, so players would be unable to reach it.
+const proxyLoopbackError = "a Velocity proxy is the public entry point for players and cannot be bound to 127.0.0.1; bind its backend servers instead"
+
 type ServerView struct {
 	models.Server
-	Stats        *docker.ContainerStats     `json:"stats,omitempty"`
-	DiskBytes    int64                      `json:"disk_bytes"`
-	Permissions  []string                   `json:"permissions"`
-	PendingPower *docker.PendingPowerAction `json:"pending_power,omitempty"`
+	ProxyName string `json:"proxy_name,omitempty"`
+	// RestartReason is set when a configuration change only takes effect
+	// after the server next starts (Velocity routes, links, cross-play).
+	RestartReason string                     `json:"restart_reason,omitempty"`
+	Stats         *docker.ContainerStats     `json:"stats,omitempty"`
+	DiskBytes     int64                      `json:"disk_bytes"`
+	Permissions   []string                   `json:"permissions"`
+	PendingPower  *docker.PendingPowerAction `json:"pending_power,omitempty"`
 }
 
 func (s *Server) toServerView(u *models.User, srv models.Server) ServerView {
+	proxyName := ""
+	if srv.ProxyID != "" {
+		if proxy, err := s.db.GetServer(srv.ProxyID); err == nil && proxy != nil {
+			proxyName = proxy.Name
+		}
+	}
+	return s.toServerViewWithProxyName(u, srv, proxyName)
+}
+
+func (s *Server) toServerViewWithProxyName(u *models.User, srv models.Server, proxyName string) ServerView {
 	if s.runtime != nil {
 		srv.Status = s.runtime.GetStatus(srv.ID)
 	}
@@ -43,11 +62,33 @@ func (s *Server) toServerView(u *models.User, srv models.Server) ServerView {
 	perms, _ := auth.EffectivePermissions(s.db, u, &srv)
 	diskBytes := s.getCachedDiskSize(srv.ID)
 	return ServerView{
-		Server:       srv,
-		Stats:        stats,
-		DiskBytes:    diskBytes,
-		Permissions:  perms,
-		PendingPower: pendingPower,
+		Server:        srv,
+		ProxyName:     proxyName,
+		Stats:         stats,
+		DiskBytes:     diskBytes,
+		Permissions:   perms,
+		PendingPower:  pendingPower,
+		RestartReason: s.restartReason(srv.ID),
+	}
+}
+
+// restartReason returns why the server needs a restart, or "" if it does not.
+func (s *Server) restartReason(serverID string) string {
+	p, err := s.db.GetRestartPending(serverID)
+	if err != nil || p == nil {
+		return ""
+	}
+	if p.Reason == "" {
+		return "Configuration changed"
+	}
+	return p.Reason
+}
+
+// markRestart flags servers whose generated configuration changed. Failing to
+// record the reminder must not fail the change itself, so errors are logged.
+func (s *Server) markRestart(reason string, serverIDs ...string) {
+	if err := s.db.MarkRestartPending(reason, serverIDs...); err != nil {
+		log.Printf("mark pending restart (%s): %v", reason, err)
 	}
 }
 
@@ -87,9 +128,22 @@ func (s *Server) handleListServers(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	proxyNames := make(map[string]string, len(list))
+	for _, srv := range list {
+		proxyNames[srv.ID] = srv.Name
+	}
 	views := make([]ServerView, 0, len(list))
 	for _, srv := range list {
-		views = append(views, s.toServerView(u, srv))
+		proxyName := ""
+		if srv.ProxyID != "" {
+			if pName, ok := proxyNames[srv.ProxyID]; ok {
+				proxyName = pName
+			} else if proxy, err := s.db.GetServer(srv.ProxyID); err == nil && proxy != nil {
+				proxyName = proxy.Name
+				proxyNames[srv.ProxyID] = proxyName
+			}
+		}
+		views = append(views, s.toServerViewWithProxyName(u, srv, proxyName))
 	}
 	writeJSON(w, http.StatusOK, views)
 }
@@ -97,23 +151,26 @@ func (s *Server) handleListServers(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleCreateServer(w http.ResponseWriter, r *http.Request) {
 	u := userFromCtx(r.Context())
 	var req struct {
-		Name        string                  `json:"name"`
-		Game        string                  `json:"game"`
-		Variant     string                  `json:"variant"`
-		Version     string                  `json:"version"`
-		Port        int                     `json:"port"`
-		ExtraPorts  []models.PortAllocation `json:"extra_ports"`
-		Crossplay   bool                    `json:"crossplay"`
-		MemoryMB    int                     `json:"memory_mb"`
-		CPULimit    float64                 `json:"cpu_limit"`
-		MaxBackups  int                     `json:"max_backups"`
-		JavaVersion string                  `json:"java_version"`
-		ExtraArgs   string                  `json:"extra_args"`
-		AutoUpdate  bool                    `json:"auto_update"`
-		AutoStart   bool                    `json:"auto_start"`
-		StartNow    bool                    `json:"start_now"`
-		AcceptEULA  bool                    `json:"accept_eula"`
-		Config      map[string]string       `json:"config"`
+		Name             string                  `json:"name"`
+		Game             string                  `json:"game"`
+		Variant          string                  `json:"variant"`
+		Version          string                  `json:"version"`
+		Port             int                     `json:"port"`
+		ExtraPorts       []models.PortAllocation `json:"extra_ports"`
+		Crossplay        bool                    `json:"crossplay"`
+		BindLoopback     bool                    `json:"bind_loopback"`
+		MemoryMB         int                     `json:"memory_mb"`
+		MemoryOverheadMB int                     `json:"memory_overhead_mb"`
+		CPULimit         float64                 `json:"cpu_limit"`
+		MaxBackups       int                     `json:"max_backups"`
+		JavaVersion      string                  `json:"java_version"`
+		ExtraArgs        string                  `json:"extra_args"`
+		RestartPolicy    string                  `json:"restart_policy"`
+		AutoUpdate       bool                    `json:"auto_update"`
+		AutoStart        bool                    `json:"auto_start"`
+		StartNow         bool                    `json:"start_now"`
+		AcceptEULA       bool                    `json:"accept_eula"`
+		Config           map[string]string       `json:"config"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON")
@@ -125,22 +182,28 @@ func (s *Server) handleCreateServer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if req.Crossplay {
-		if req.Variant == "" {
-			req.Variant = "paper"
+		if req.Game == "velocity" {
+			if req.Variant == "" {
+				req.Variant = "velocity"
+			}
+		} else {
+			if req.Variant == "" {
+				req.Variant = "paper"
+			}
+			if (req.Game != "" && req.Game != "minecraft-java") ||
+				(req.Variant != "paper" && req.Variant != "fabric") ||
+				(req.Version != "" && req.Version != games.CrossplayVersion) ||
+				(req.JavaVersion != "" && req.JavaVersion != "25") {
+				writeError(w, http.StatusBadRequest, "managed cross-play requires Paper or Fabric "+games.CrossplayVersion+" with Java 25")
+				return
+			}
+			req.Game, req.Version = "minecraft-java", games.CrossplayVersion
+			if req.Config == nil {
+				req.Config = make(map[string]string)
+			}
+			req.Config["online-mode"] = "true"
+			req.Config["enforce-secure-profile"] = "false"
 		}
-		if (req.Game != "" && req.Game != "minecraft-java") ||
-			(req.Variant != "paper" && req.Variant != "fabric") ||
-			(req.Version != "" && req.Version != games.CrossplayVersion) ||
-			(req.JavaVersion != "" && req.JavaVersion != "25") {
-			writeError(w, http.StatusBadRequest, "managed cross-play requires Paper or Fabric "+games.CrossplayVersion+" with Java 25")
-			return
-		}
-		req.Game, req.Version = "minecraft-java", games.CrossplayVersion
-		if req.Config == nil {
-			req.Config = make(map[string]string)
-		}
-		req.Config["online-mode"] = "true"
-		req.Config["enforce-secure-profile"] = "false"
 	}
 	if (req.Game == "minecraft-java" || req.Game == "minecraft-bedrock") && !req.AcceptEULA {
 		writeError(w, http.StatusBadRequest, "you must accept the Minecraft EULA to create a Minecraft server")
@@ -165,6 +228,12 @@ func (s *Server) handleCreateServer(w http.ResponseWriter, r *http.Request) {
 		vers, _ := drv.ListVersions(r.Context(), req.Variant)
 		if len(vers) > 0 {
 			req.Version = vers[0].Version
+		}
+	}
+	if req.Game == "velocity" {
+		if err := games.ValidateVelocityVersion(req.Version); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
 		}
 	}
 	s.portsMu.Lock()
@@ -204,6 +273,20 @@ func (s *Server) handleCreateServer(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.MaxBackups < 0 || req.MaxBackups > 1000 {
 		writeError(w, http.StatusBadRequest, "max_backups must be between 0 and 1000")
+		return
+	}
+	if req.MemoryOverheadMB != 0 && (req.MemoryOverheadMB < 256 || req.MemoryOverheadMB > 8192) {
+		writeError(w, http.StatusBadRequest, "memory_overhead_mb must be 0 (auto) or between 256 and 8192")
+		return
+	}
+	if req.MemoryOverheadMB == 0 && req.Game == "minecraft-java" && (req.Variant == "fabric" || req.Variant == "forge") {
+		// Modded servers need more native memory than the JVM heap shows; new
+		// ones start with a visible 1 GiB allowance that admins can change.
+		req.MemoryOverheadMB = 1024
+	}
+	req.RestartPolicy = strings.TrimSpace(req.RestartPolicy)
+	if req.RestartPolicy != "" && req.RestartPolicy != "on-failure" && req.RestartPolicy != "unless-stopped" {
+		writeError(w, http.StatusBadRequest, "restart_policy must be empty, on-failure, or unless-stopped")
 		return
 	}
 
@@ -256,27 +339,44 @@ func (s *Server) handleCreateServer(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if req.Game == "velocity" && req.BindLoopback {
+		writeError(w, http.StatusBadRequest, proxyLoopbackError)
+		return
+	}
+	proxySecret := ""
+	if req.Game == "velocity" {
+		sec, serr := games.GenerateProxySecret()
+		if serr != nil {
+			writeError(w, http.StatusInternalServerError, "failed to generate proxy secret")
+			return
+		}
+		proxySecret = sec
+	}
 	srv := &models.Server{
-		ID:          uuid.NewString(),
-		ShortID:     shortID,
-		Name:        req.Name,
-		Game:        req.Game,
-		Variant:     req.Variant,
-		Version:     req.Version,
-		AutoUpdate:  req.AutoUpdate,
-		AutoStart:   req.AutoStart,
-		Port:        port,
-		Protocol:    meta.Protocol,
-		ExtraPorts:  validatedExtra,
-		GeyserPort:  geyserPort,
-		MemoryMB:    memMB,
-		CPULimit:    cpuLimit,
-		MaxBackups:  req.MaxBackups,
-		JavaVersion: req.JavaVersion,
-		ExtraArgs:   req.ExtraArgs,
-		EnvJSON:     "{}",
-		Status:      "offline",
-		OwnerID:     u.ID,
+		ID:               uuid.NewString(),
+		ShortID:          shortID,
+		Name:             req.Name,
+		Game:             req.Game,
+		Variant:          req.Variant,
+		Version:          req.Version,
+		AutoUpdate:       req.AutoUpdate,
+		AutoStart:        req.AutoStart,
+		Port:             port,
+		Protocol:         meta.Protocol,
+		ExtraPorts:       validatedExtra,
+		GeyserPort:       geyserPort,
+		ProxySecret:      proxySecret,
+		BindLoopback:     req.BindLoopback,
+		MemoryMB:         memMB,
+		MemoryOverheadMB: req.MemoryOverheadMB,
+		CPULimit:         cpuLimit,
+		MaxBackups:       req.MaxBackups,
+		JavaVersion:      req.JavaVersion,
+		ExtraArgs:        req.ExtraArgs,
+		RestartPolicy:    req.RestartPolicy,
+		EnvJSON:          "{}",
+		Status:           "offline",
+		OwnerID:          u.ID,
 	}
 
 	dataDir := s.cfg.ServerDataDir(srv.ID)
@@ -328,17 +428,20 @@ func (s *Server) handleUpdateServer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Name            *string                  `json:"name"`
-		Port            *int                     `json:"port"`
-		EnableNetherNet bool                     `json:"enable_nethernet"`
-		ExtraPorts      *[]models.PortAllocation `json:"extra_ports"`
-		MemoryMB        *int                     `json:"memory_mb"`
-		CPULimit        *float64                 `json:"cpu_limit"`
-		MaxBackups      *int                     `json:"max_backups"`
-		JavaVersion     *string                  `json:"java_version"`
-		ExtraArgs       *string                  `json:"extra_args"`
-		AutoUpdate      *bool                    `json:"auto_update"`
-		AutoStart       *bool                    `json:"auto_start"`
+		Name             *string                  `json:"name"`
+		Port             *int                     `json:"port"`
+		EnableNetherNet  bool                     `json:"enable_nethernet"`
+		ExtraPorts       *[]models.PortAllocation `json:"extra_ports"`
+		BindLoopback     *bool                    `json:"bind_loopback"`
+		MemoryMB         *int                     `json:"memory_mb"`
+		MemoryOverheadMB *int                     `json:"memory_overhead_mb"`
+		CPULimit         *float64                 `json:"cpu_limit"`
+		MaxBackups       *int                     `json:"max_backups"`
+		JavaVersion      *string                  `json:"java_version"`
+		ExtraArgs        *string                  `json:"extra_args"`
+		RestartPolicy    *string                  `json:"restart_policy"`
+		AutoUpdate       *bool                    `json:"auto_update"`
+		AutoStart        *bool                    `json:"auto_start"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON")
@@ -346,7 +449,7 @@ func (s *Server) handleUpdateServer(w http.ResponseWriter, r *http.Request) {
 	}
 
 	isAdmin := u.Role == models.RoleAdmin
-	if !isAdmin && (req.EnableNetherNet || req.Port != nil || req.ExtraPorts != nil || req.MemoryMB != nil || req.CPULimit != nil || req.MaxBackups != nil || req.JavaVersion != nil || req.ExtraArgs != nil) {
+	if !isAdmin && (req.EnableNetherNet || req.Port != nil || req.ExtraPorts != nil || req.BindLoopback != nil || req.MemoryMB != nil || req.MemoryOverheadMB != nil || req.CPULimit != nil || req.MaxBackups != nil || req.JavaVersion != nil || req.ExtraArgs != nil || req.RestartPolicy != nil) {
 		writeError(w, http.StatusForbidden, "only administrators can modify server resources, ports, retention, or JVM flags")
 		return
 	}
@@ -410,10 +513,17 @@ func (s *Server) handleUpdateServer(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "the managed Bedrock port must use both TCP and UDP")
 			return
 		}
-		if req.JavaVersion != nil && *req.JavaVersion != "" && *req.JavaVersion != "25" {
+		if srv.Game != "velocity" && req.JavaVersion != nil && *req.JavaVersion != "" && *req.JavaVersion != "25" {
 			writeError(w, http.StatusBadRequest, "managed cross-play requires Java 25")
 			return
 		}
+	}
+	if req.BindLoopback != nil {
+		if *req.BindLoopback && srv.Game == "velocity" {
+			writeError(w, http.StatusBadRequest, proxyLoopbackError)
+			return
+		}
+		srv.BindLoopback = *req.BindLoopback
 	}
 	if req.MemoryMB != nil {
 		if *req.MemoryMB < 512 || *req.MemoryMB > 262144 {
@@ -421,6 +531,21 @@ func (s *Server) handleUpdateServer(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		srv.MemoryMB = *req.MemoryMB
+	}
+	if req.MemoryOverheadMB != nil {
+		if *req.MemoryOverheadMB != 0 && (*req.MemoryOverheadMB < 256 || *req.MemoryOverheadMB > 8192) {
+			writeError(w, http.StatusBadRequest, "memory_overhead_mb must be 0 (auto) or between 256 and 8192")
+			return
+		}
+		srv.MemoryOverheadMB = *req.MemoryOverheadMB
+	}
+	if req.RestartPolicy != nil {
+		rp := strings.TrimSpace(*req.RestartPolicy)
+		if rp != "" && rp != "on-failure" && rp != "unless-stopped" {
+			writeError(w, http.StatusBadRequest, "restart_policy must be empty, on-failure, or unless-stopped")
+			return
+		}
+		srv.RestartPolicy = rp
 	}
 	if req.CPULimit != nil {
 		if *req.CPULimit < 0.25 || *req.CPULimit > 128 {
@@ -455,6 +580,9 @@ func (s *Server) handleUpdateServer(w http.ResponseWriter, r *http.Request) {
 	}
 	if portChanged {
 		s.syncServerPortToConfig(srv)
+		if srv.ProxyID != "" {
+			s.markRestart("A linked backend's port changed", srv.ProxyID)
+		}
 	}
 	s.recordAudit(u, srv.ID, "server.update", srv.Name)
 	writeJSON(w, http.StatusOK, s.toServerView(u, *srv))
@@ -487,6 +615,27 @@ func (s *Server) handleDeleteServer(w http.ResponseWriter, r *http.Request) {
 	_ = os.RemoveAll(s.cfg.BackupsDir(srv.ID))
 	_ = os.Remove(s.cfg.ServerBannerPath(srv.ID))
 
+	if srv.Game == "velocity" {
+		if linked, err := s.db.ListServersByProxy(srv.ID); err == nil {
+			for _, b := range linked {
+				backendDir := s.cfg.ServerDataDir(b.ID)
+				_ = s.withBackendLock(b.ID, func() error {
+					if uerr := games.UnconfigureBackendProxy(backendDir, b.Variant); uerr != nil {
+						return uerr
+					}
+					return s.cfg.SetContainerDataOwner(backendDir)
+				})
+				s.markRestart("Its Velocity proxy was deleted", b.ID)
+			}
+		}
+		_ = s.db.ClearProxyLinksForProxy(srv.ID)
+		if s.runtime != nil {
+			_ = s.runtime.RemoveProxyNetwork(context.Background(), srv.ShortID)
+		}
+	}
+	if srv.ProxyID != "" {
+		_ = s.db.DeleteProxyRoutesForBackend(srv.ID)
+	}
 	if err := s.db.DeleteServer(srv.ID); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -651,7 +800,13 @@ func (s *Server) handleSwitchSoftware(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if srv.GeyserPort != 0 {
+	if srv.Game == "velocity" {
+		if err := games.ValidateVelocityVersion(req.Version); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+	if srv.GeyserPort != 0 && srv.Game != "velocity" {
 		writeError(w, http.StatusBadRequest, "managed cross-play keeps its "+srv.Variant+" "+games.CrossplayVersion+" setup; use Updates to install newer builds")
 		return
 	}
@@ -923,6 +1078,10 @@ func (s *Server) syncServerPortToConfig(srv *models.Server) {
 		_ = drv.WriteConfig(dataDir, map[string]string{"server-port": pStr})
 	case "terraria":
 		_ = drv.WriteConfig(dataDir, map[string]string{"port": pStr})
+	case "velocity":
+		if err := games.UpdateVelocityPort(dataDir, srv.Port); err == nil {
+			_ = s.cfg.SetContainerDataOwner(dataDir)
+		}
 	}
 }
 
@@ -943,9 +1102,18 @@ func (s *Server) handleGetConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	schema := drv.Meta().ConfigSchema
 	if srv.GeyserPort != 0 {
-		visible := schema[:0]
+		visible := make([]games.ConfigField, 0, len(schema))
 		for _, field := range schema {
-			if field.Key != "online-mode" && field.Key != "enforce-secure-profile" {
+			if field.Key == "online-mode" || (srv.Game != "velocity" && field.Key == "enforce-secure-profile") {
+				continue
+			}
+			visible = append(visible, field)
+		}
+		schema = visible
+	} else if srv.ProxyID != "" {
+		visible := make([]games.ConfigField, 0, len(schema))
+		for _, field := range schema {
+			if field.Key != "online-mode" {
 				visible = append(visible, field)
 			}
 		}
@@ -985,7 +1153,14 @@ func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 			req.Values = make(map[string]string)
 		}
 		req.Values["online-mode"] = "true"
-		req.Values["enforce-secure-profile"] = "false"
+		if srv.Game != "velocity" {
+			req.Values["enforce-secure-profile"] = "false"
+		}
+	} else if srv.ProxyID != "" {
+		if req.Values == nil {
+			req.Values = make(map[string]string)
+		}
+		req.Values["online-mode"] = "false"
 	}
 	if err := drv.WriteConfig(s.cfg.ServerDataDir(srv.ID), req.Values); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())

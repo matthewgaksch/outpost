@@ -66,10 +66,19 @@ type modrinthVariantSpec struct {
 }
 
 func modrinthSpecForVariant(game, variant string) modrinthVariantSpec {
+	if game == "velocity" {
+		return modrinthVariantSpec{
+			Supported:    true,
+			TargetDir:    "plugins",
+			Loaders:      []string{"velocity"},
+			SearchFacets: [][]string{{"categories:velocity"}},
+			ItemLabel:    "Plugin",
+		}
+	}
 	if game != "minecraft-java" {
 		return modrinthVariantSpec{
 			Supported: false,
-			Reason:    "Modrinth plugins & mods are supported for Minecraft: Java Edition servers.",
+			Reason:    "Modrinth plugins & mods are supported for Minecraft: Java Edition and Velocity servers.",
 		}
 	}
 	switch strings.ToLower(strings.TrimSpace(variant)) {
@@ -194,7 +203,7 @@ func (s *Server) executeModrinthSearch(w http.ResponseWriter, r *http.Request, g
 	facets := make([][]string, 0, len(spec.SearchFacets)+3)
 	facets = append(facets, spec.SearchFacets...)
 	facets = append(facets, []string{"server_side:required", "server_side:optional"})
-	if !allVersions && strings.TrimSpace(mcVersion) != "" && !strings.EqualFold(mcVersion, "latest") {
+	if !allVersions && game != "velocity" && strings.TrimSpace(mcVersion) != "" && !strings.EqualFold(mcVersion, "latest") {
 		facets = append(facets, []string{"versions:" + strings.TrimSpace(mcVersion)})
 	}
 	if category != "" && validModrinthCategory.MatchString(category) {
@@ -383,7 +392,7 @@ func (s *Server) handleModrinthInstall(w http.ResponseWriter, r *http.Request) {
 		loadersJSON, _ := json.Marshal(spec.Loaders)
 		vp := url.Values{}
 		vp.Set("loaders", string(loadersJSON))
-		if !req.AllVersions && strings.TrimSpace(srv.Version) != "" && !strings.EqualFold(srv.Version, "latest") {
+		if !req.AllVersions && srv.Game != "velocity" && strings.TrimSpace(srv.Version) != "" && !strings.EqualFold(srv.Version, "latest") {
 			gvsJSON, _ := json.Marshal([]string{strings.TrimSpace(srv.Version)})
 			vp.Set("game_versions", string(gvsJSON))
 		}

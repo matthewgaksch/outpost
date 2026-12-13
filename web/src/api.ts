@@ -17,6 +17,8 @@ import type {
   PendingPowerAction,
   PortAllocation,
   PowerRequestOptions,
+  ProxyNetworkInfo,
+  ProxyRoute,
   PublicPageConfig,
   PublicPageLink,
   PublicPageView,
@@ -171,11 +173,14 @@ export const api = {
     port?: number;
     extra_ports?: PortAllocation[];
     crossplay?: boolean;
+    bind_loopback?: boolean;
     memory_mb: number;
+    memory_overhead_mb?: number;
     cpu_limit: number;
     max_backups?: number;
     java_version?: string;
     extra_args?: string;
+    restart_policy?: string;
     auto_update: boolean;
     auto_start: boolean;
     start_now: boolean;
@@ -189,11 +194,14 @@ export const api = {
       port: number;
       enable_nethernet: boolean;
       extra_ports: PortAllocation[];
+      bind_loopback: boolean;
       memory_mb: number;
+      memory_overhead_mb: number;
       cpu_limit: number;
       max_backups: number;
       java_version: string;
       extra_args: string;
+      restart_policy: string;
       auto_update: boolean;
       auto_start: boolean;
     }>,
@@ -243,6 +251,38 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ acknowledge_content_warning: acknowledgeContentWarning }),
     }),
+  getProxyNetwork: (id: string) => request<ProxyNetworkInfo>(`/api/servers/${id}/proxy/network`),
+  addProxyRoute: (
+    id: string,
+    body: {
+      name: string;
+      backend_server_id?: string;
+      target_address?: string;
+      domains: string[];
+      is_default: boolean;
+      bind_loopback?: boolean;
+    },
+  ) => request<ProxyRoute>(`/api/servers/${id}/proxy/routes`, { method: 'POST', body: JSON.stringify(body) }),
+  updateProxyRoute: (
+    id: string,
+    rid: string,
+    body: Partial<{
+      name: string;
+      target_address: string;
+      domains: string[];
+      is_default: boolean;
+      sort_order: number;
+    }>,
+  ) => request<ProxyRoute>(`/api/servers/${id}/proxy/routes/${rid}`, { method: 'PUT', body: JSON.stringify(body) }),
+  reorderProxyRoutes: (id: string, routeIds: string[]) =>
+    request<{ ok: boolean }>(`/api/servers/${id}/proxy/route-order`, {
+      method: 'PUT',
+      body: JSON.stringify({ route_ids: routeIds }),
+    }),
+  deleteProxyRoute: (id: string, rid: string) =>
+    request<{ ok: boolean }>(`/api/servers/${id}/proxy/routes/${rid}`, { method: 'DELETE' }),
+  syncProxyFloodgate: (id: string) =>
+    request<{ synced: string[]; missing_key: boolean }>(`/api/servers/${id}/proxy/sync-floodgate`, { method: 'POST' }),
   getPregen: (id: string) => request<PregenStatus>(`/api/servers/${id}/pregen`),
   startPregen: (id: string, body: { world: string; shape: string; center_x: number; center_z: number; radius: number }) =>
     request<{ ok: boolean }>(`/api/servers/${id}/pregen/start`, { method: 'POST', body: JSON.stringify(body) }),

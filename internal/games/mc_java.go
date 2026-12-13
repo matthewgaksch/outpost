@@ -402,6 +402,11 @@ func (d *MinecraftJavaDriver) Prepare(ctx context.Context, srv *models.Server, d
 	}
 
 	var pluginArgs, pluginEnv []string
+	var networkName string
+	backendProxy := BackendProxyContextFrom(ctx)
+	if backendProxy != nil && srv.GeyserPort != 0 {
+		return nil, fmt.Errorf("standalone Geyser cross-play cannot be enabled on a server linked to a Velocity proxy")
+	}
 	if srv.GeyserPort != 0 {
 		platform, ok := CrossplayPlatform(srv.Variant)
 		if !ok {
@@ -420,12 +425,44 @@ func (d *MinecraftJavaDriver) Prepare(ctx context.Context, srv *models.Server, d
 		} else {
 			_, pluginEnv = crossplayRuntime(srv.GeyserPort)
 		}
+	} else if backendProxy != nil {
+		if err := writeKeyValueFileInRoot(dataDir, "server.properties", map[string]string{
+			"online-mode": "false",
+		}, "Minecraft server properties - managed by Gaksch Outpost"); err != nil {
+			return nil, err
+		}
+		switch strings.ToLower(strings.TrimSpace(srv.Variant)) {
+		case "paper", "purpur":
+			if err := ConfigurePaperVelocityForwarding(dataDir, true, backendProxy.ProxySecret); err != nil {
+				return nil, fmt.Errorf("configure Paper Velocity forwarding: %w", err)
+			}
+			if backendProxy.HasGeyser {
+				fgArgs, err := EnsureBackendFloodgate(ctx, dataDir, backendProxy.ProxyDataDir, srv.AutoUpdate, emit)
+				if err != nil {
+					return nil, err
+				}
+				pluginArgs = append(pluginArgs, fgArgs...)
+			}
+		case "fabric":
+			if err := EnsureFabricProxyLite(ctx, dataDir, srv.Version, backendProxy.ProxySecret, emit); err != nil {
+				return nil, err
+			}
+		}
+		networkName = backendProxy.NetworkName
 	}
 
 	image := SelectJavaImage(srv.Version, srv.JavaVersion)
 	memMB := srv.MemoryMB
 	if memMB < 512 {
 		memMB = 1024
+	}
+	// 0 keeps the engine default (256 MiB). New Fabric/Forge servers store
+	// 1024 explicitly at creation, so existing servers' limits never change
+	// silently on upgrade.
+	overheadMB := srv.MemoryOverheadMB
+	bindAddr := ""
+	if srv.BindLoopback {
+		bindAddr = "127.0.0.1"
 	}
 
 	// Ensure server binary is installed for the requested build
@@ -441,14 +478,18 @@ func (d *MinecraftJavaDriver) Prepare(ctx context.Context, srv *models.Server, d
 			return nil, err
 		}
 		return &ContainerSpec{
-			Image:       image,
-			Cmd:         cmd,
-			WorkingDir:  "/data",
-			Port:        srv.Port,
-			Protocol:    "tcp",
-			MemoryMB:    memMB,
-			CPULimit:    srv.CPULimit,
-			HostDataDir: hostDataDir,
+			Image:            image,
+			Cmd:              cmd,
+			WorkingDir:       "/data",
+			Port:             srv.Port,
+			Protocol:         "tcp",
+			BindAddress:      bindAddr,
+			NetworkName:      networkName,
+			MemoryMB:         memMB,
+			MemoryOverheadMB: overheadMB,
+			RestartPolicy:    srv.RestartPolicy,
+			CPULimit:         srv.CPULimit,
+			HostDataDir:      hostDataDir,
 		}, nil
 	}
 
@@ -488,15 +529,19 @@ func (d *MinecraftJavaDriver) Prepare(ctx context.Context, srv *models.Server, d
 	cmd = append(cmd, "nogui")
 
 	return &ContainerSpec{
-		Image:       image,
-		Cmd:         cmd,
-		Env:         pluginEnv,
-		WorkingDir:  "/data",
-		Port:        srv.Port,
-		Protocol:    "tcp",
-		MemoryMB:    memMB,
-		CPULimit:    srv.CPULimit,
-		HostDataDir: hostDataDir,
+		Image:            image,
+		Cmd:              cmd,
+		Env:              pluginEnv,
+		WorkingDir:       "/data",
+		Port:             srv.Port,
+		Protocol:         "tcp",
+		BindAddress:      bindAddr,
+		NetworkName:      networkName,
+		MemoryMB:         memMB,
+		MemoryOverheadMB: overheadMB,
+		RestartPolicy:    srv.RestartPolicy,
+		CPULimit:         srv.CPULimit,
+		HostDataDir:      hostDataDir,
 	}, nil
 }
 

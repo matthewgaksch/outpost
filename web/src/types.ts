@@ -203,11 +203,18 @@ export interface Server {
   protocol: string;
   extra_ports?: PortAllocation[];
   geyser_port?: number;
+  proxy_id?: string;
+  proxy_name?: string;
+  /** Set when a configuration change only applies after the next start. */
+  restart_reason?: string;
+  bind_loopback?: boolean;
   memory_mb: number;
+  memory_overhead_mb?: number;
   cpu_limit: number;
   max_backups?: number;
   java_version: string;
   extra_args: string;
+  restart_policy?: '' | 'on-failure' | 'unless-stopped' | string;
   status: ServerStatus;
   owner_id: string;
   created_at: string;
@@ -215,6 +222,44 @@ export interface Server {
   disk_bytes: number;
   permissions: string[];
   pending_power?: PendingPowerAction | null;
+}
+
+export interface ProxyRoute {
+  id: string;
+  proxy_id: string;
+  name: string;
+  backend_server_id?: string;
+  target_address?: string;
+  domains: string[];
+  is_default: boolean;
+  sort_order: number;
+  created_at: string;
+  updated_at: string;
+  backend_name?: string;
+  backend_variant?: string;
+  backend_version?: string;
+  backend_port?: number;
+  backend_status?: ServerStatus;
+  bind_loopback?: boolean;
+  backend_restart_reason?: string;
+}
+
+export interface EligibleProxyBackend {
+  id: string;
+  name: string;
+  variant: string;
+  version: string;
+  port: number;
+  status: ServerStatus;
+}
+
+export interface ProxyNetworkInfo {
+  routes: ProxyRoute[];
+  eligible_backends: EligibleProxyBackend[];
+  geyser_port?: number;
+  has_floodgate_key: boolean;
+  network_name: string;
+  restart_reason?: string;
 }
 
 export interface CrossplayPluginStatus {

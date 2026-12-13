@@ -51,6 +51,8 @@ export function getRecommendedResources(
       return { memoryMB: 2048, cpuCores: 2 };
     case 'minecraft-bedrock':
       return { memoryMB: 2048, cpuCores: 2 };
+    case 'velocity':
+      return { memoryMB: 512, cpuCores: 1, note: 'Velocity proxy needs minimal RAM (512 MB - 1 GB).' };
     case 'terraria':
       if (v === 'tmodloader') {
         return { memoryMB: 2048, cpuCores: 2 };
