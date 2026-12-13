@@ -5,6 +5,9 @@
 - The Homebrew cask installs and updates the Docker panel on macOS and Linux.
   Upgrades preserve ports, snapshot the database and leave games running.
   Homebrew removal keeps data for reinstallation on the same Docker engine.
+- The Windows RC2 installer includes both Docker images and checks their
+  digests against a pinned release manifest. The tray recognizes newer
+  numbered release candidates for preview and RC users.
 - Windows Uninstall now offers data retention or confirmed full removal.
   It checks volume ownership and preserves shared images and unrelated files.
 - The macOS and Linux uninstaller offers keep, remove all and cancel. It

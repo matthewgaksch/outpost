@@ -8,6 +8,14 @@ docker --context desktop-linux version --format '{{.Server.Os}} {{.Server.Versio
 
 ## Install with Windows Setup
 
+The private RC2 build is `Gaksch-Outpost-Setup-1.0.0-rc.2.exe`.
+Verify the signed release inventory before running it. Windows will show an
+unknown publisher because this build has no Authenticode signature. Both
+Linux Docker images are bundled. Setup selects AMD64 or ARM64 from the
+running engine and verifies the release manifest and selected image before
+loading it. No registry account or image download is needed for the panel.
+Individual games can still require downloads.
+
 Run the per-user installer. The welcome page checks Docker Desktop, its Linux engine and Compose. Choose **Check again** if the engine is still starting. Then select a new or empty folder for the launcher,
 icon, license and uninstaller. The default is `%LOCALAPPDATA%\Programs\Gaksch Outpost`.
 Choose desktop and Start menu shortcuts independently and review the local ports.

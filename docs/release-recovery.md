@@ -103,3 +103,33 @@ four cask checksum entries match the two archives. Run
 `python3 scripts/test-homebrew-package.py` for offline regression checks.
 For a Docker rehearsal, follow the fixture requirements at the top of
 `scripts/test-homebrew.sh` with a disposable Homebrew prefix and engine.
+
+## Windows and release inventory
+
+Build the tray on Windows with `scripts/build-tray.ps1`. Copy its output to
+`scripts/windows/OutpostTray.exe` in the release checkout. With NSIS on PATH
+or `MAKENSIS` set, run `python3 scripts/package-windows.py bin/release/downloads`.
+This directory must contain the signed preview manifest, its detached
+signature and both matching image archives. The builder verifies them and
+embeds the two images in a versioned Setup executable. Keep the generated
+`windows.json` with its matching executable. The normal CI smoke installer
+uses a registry and is separate from this offline package.
+
+Stage the shell installer with signed-channel support, uninstaller, cask and pinned public key as
+`install.sh`, `uninstall.sh`, `outpost.rb` and `release.pub` in `bin/release`.
+The downloads directory also needs the frozen legacy feed, both legacy
+images, Homebrew metadata and archives. Review the complete set before
+running `python3 scripts/verify-distribution.py --sign bin/release` with
+`OUTPOST_SIGNING_KEY` set outside the release directory. A detached RSA
+signature covers the SHA-256 inventory, including Windows Setup. This does
+not supply a Windows Authenticode publisher identity.
+
+From a trusted checkout, use `python3 scripts/verify-distribution.py bin/release`
+to check the signatures and package contents again. Use the same packaging
+toolchain for byte-for-byte Homebrew rebuild checks. Never trust a public key
+solely because it was included in a download.
+
+Run `python3 scripts/test-stability.py IMAGE --seconds 300` with a local
+Docker image on a disposable host. The test uses a fresh data path, concurrent
+authenticated reads, two controlled restarts and a final SQLite integrity
+check. It does not exercise game workloads or the production Docker socket.

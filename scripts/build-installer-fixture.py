@@ -1,6 +1,7 @@
 """Compile isolated NSIS fixtures. Docker Desktop is unavailable on Windows hosted runners."""
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import hashlib
 import os
 import shutil
 import subprocess
@@ -75,8 +76,18 @@ FunctionEnd
         # No operator to click Close on the final progress page over SSH.
         source = source.replace('Section "Uninstall"', 'Section "Uninstall"\n  SetAutoClose true')
         nsi.write_text(source)
-        subprocess.run([os.environ.get("MAKENSIS", "makensis"), "-V2", "-DOUTPOST_VERSION=1.0.0",
-                        "-DOUTPOST_IMAGE=outpost-removal-fixture:panel",
+        flags = ["-DOUTPOST_VERSION=1.0.0", "-DOUTPOST_IMAGE=outpost-removal-fixture:panel"]
+        if "--bundle" in sys.argv:
+            bundle = Path(sys.argv[sys.argv.index("--bundle") + 1]).resolve()
+            subprocess.run([sys.executable, repo / "scripts/package-homebrew.py",
+                            bundle / "preview.txt", root / "verified"], check=True)
+            manifest = (bundle / "preview.txt").read_bytes()
+            rows = manifest.decode("ascii").splitlines()
+            pin = hashlib.sha256(manifest).hexdigest()
+            ps.write_text(text.replace("OUTPOST_MANIFEST_SHA256", pin))
+            flags = ["-DOUTPOST_VERSION=" + rows[0].split()[2], "-DOUTPOST_IMAGE=outpost-bundled",
+                     "-DOUTPOST_BUILD=" + rows[1].split()[1], "-DOUTPOST_BUNDLE=" + str(bundle)]
+        subprocess.run([os.environ.get("MAKENSIS", "makensis"), "-V2", *flags,
                         "-DOUTPOST_OUTPUT=" + str(output / "fixture-setup.exe"), str(nsi)], check=True)
         sys.exit(0)
     text = ps.read_text()
@@ -86,8 +97,8 @@ function Invoke-Docker {}
 function Get-DockerDesktop([switch]$Installing) { return @{} }
 """ + text[text.index("function Invoke-OutpostCompose"):]
     text = text[:text.index("function Wait-Outpost")] + "function Wait-Outpost($url) {}\n" + text[text.index("function Get-OutpostSettings"):]
-    text = text[:text.index("            if ($Image -eq 'outpost-cloudflare:3cbd51a')")] + text[text.index("            Invoke-Docker volume create"):]
+    text = text[:text.index("            if ($Image -eq 'outpost-bundled')")] + text[text.index("            Invoke-Docker volume create"):]
     ps.write_text(text)
-    for version in ("1.0.0", "1.1.0"):
+    for version in ("1.0.0-preview.3cbd51a", "1.0.0-rc.1", "1.0.0-rc.2", "1.0.0", "1.1.0"):
         subprocess.run([os.environ.get("MAKENSIS", "makensis"), "-V2", "-DOUTPOST_VERSION=" + version,
                         "-DOUTPOST_OUTPUT=" + str(output / (version + ".exe")), str(nsi)], check=True)

@@ -176,10 +176,19 @@ internal sealed class Tray : ApplicationContext
 
     internal static bool Newer(string current, string latest)
     {
+        if (String.IsNullOrEmpty(current) || String.IsNullOrEmpty(latest)) return false;
+        string[] from = current.TrimStart('v').Split('+')[0].Split('-');
+        string[] to = latest.TrimStart('v').Split('+')[0].Split('-');
         Version a, b;
-        return !String.IsNullOrEmpty(latest) && Version.TryParse(latest.TrimStart('v'), out b)
-            && Version.TryParse(current.TrimStart('v').Split('-', '+')[0], out a)
-            && (b > a || (b == a && current.Contains("-")));
+        if (!Version.TryParse(from[0], out a) || !Version.TryParse(to[0], out b)) return false;
+        if (to.Length == 1) return b > a || (b == a && from.Length > 1);
+        // Only preview and RC installations receive release candidate notices.
+        if (from.Length != 2 || to.Length != 2 || !to[1].StartsWith("rc.", StringComparison.Ordinal)) return false;
+        int target, installed;
+        if (!Int32.TryParse(to[1].Substring(3), out target) || target < 1 || b < a) return false;
+        if (from[1] == "preview" || from[1].StartsWith("preview.", StringComparison.Ordinal)) return true;
+        return from[1].StartsWith("rc.", StringComparison.Ordinal)
+            && Int32.TryParse(from[1].Substring(3), out installed) && (b > a || target > installed);
     }
 
     async void CheckUpdates(bool manual)

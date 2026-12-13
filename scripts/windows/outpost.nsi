@@ -507,7 +507,16 @@ Section "Install Outpost"
   SetShellVarContext current
   System::Call 'kernel32::SetEnvironmentVariable(t "OUTPOST_SETUP_DIRECTORY", t "$INSTDIR")'
   SetOutPath "$PLUGINSDIR"
+!ifdef OUTPOST_BUNDLE
+  DetailPrint "Verifying and loading the bundled Outpost image into Docker Desktop."
+  File "${OUTPOST_BUNDLE}\preview.txt"
+  SetCompress off
+  File "/oname=image-amd64.tar.gz" "${OUTPOST_BUNDLE}\outpost-${OUTPOST_BUILD}-amd64.tar.gz"
+  File "/oname=image-arm64.tar.gz" "${OUTPOST_BUNDLE}\outpost-${OUTPOST_BUILD}-arm64.tar.gz"
+  SetCompress auto
+!else
   DetailPrint "Starting Outpost. The first Docker image download may take a few minutes."
+!endif
   nsExec::ExecToLog '"${POWERSHELL}" -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File "$PLUGINSDIR\install-windows.ps1" -Setup $PortArgs -DesktopShortcut $DesktopChoice -MenuShortcut $MenuChoice -StartAtLogin $StartAtLogin -RestartOnFailure $RestartOnFailure -Image "${OUTPOST_IMAGE}"'
   Pop $0
   ${If} $0 == "2"

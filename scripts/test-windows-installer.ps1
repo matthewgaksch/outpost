@@ -18,7 +18,13 @@ function Install-Fixture($version, [switch]$Reject) {
     }
     if ($proc.ExitCode -or (Get-ItemProperty $key).DisplayVersion -ne $version) { throw "Setup failed for $version" }
 }
+Install-Fixture '1.0.0-preview.3cbd51a'
+Install-Fixture '1.0.0-rc.1'
+Install-Fixture '1.0.0-rc.2'
+Install-Fixture '1.0.0-rc.1' -Reject
+Install-Fixture '1.0.0-preview.3cbd51a' -Reject
 Install-Fixture '1.0.0'
+Install-Fixture '1.0.0-rc.2' -Reject
 if (!(Test-Path $settings) -or !(Test-Path $startup)) { throw 'Missing shortcuts' }
 Set-ItemProperty $key ShowTray 0
 Set-Content "$app\personal.txt" 'keep'

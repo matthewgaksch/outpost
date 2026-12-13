@@ -15,7 +15,7 @@ unset OUTPOST_PORT OUTPOST_SFTP_PORT OUTPOST_IMAGE
 test -z "$(docker ps -aq --filter label=com.docker.compose.project=outpostrcfixture)"
 test -z "$(docker ps -aq --filter name=^/outpostrcfixture-panel$)"
 mkdir "$run/public"
-cp -R ../outpost-site/public/downloads "$run/public/"
+cp -R "${OUTPOST_TEST_DOWNLOADS:-../outpost-site/public/downloads}" "$run/public/"
 python3 -m http.server 19674 --bind 127.0.0.1 --directory "$run/public" >"$run/http.log" 2>&1 &
 http=$!
 trap 'if test -f "$run/home/docker-compose.yml";then (cd "$run/home";docker compose down --timeout 8);fi;kill "$http"' EXIT

@@ -169,3 +169,4 @@ jobs:
           docker build --pull -t outpost:check .
           docker run --rm --network none outpost:check --version
           python3 scripts/test-uninstall.py outpost:check
+          python3 scripts/test-stability.py outpost:check --seconds 15

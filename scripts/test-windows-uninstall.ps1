@@ -1,6 +1,7 @@
 #Requires -Version 5.1
 # Run only with the disposable NSIS build from build-installer-fixture.py --docker.
-param([Parameter(Mandatory)][string]$BaseImage)
+param([Parameter(Mandatory)][string]$BaseImage,
+      [ValidatePattern('^[0-9a-f]{7,40}$')][string]$BundleBuild)
 $ErrorActionPreference = 'Stop'
 $fixture = Join-Path $PSScriptRoot '..\bin\installer-tests'
 $setup = Join-Path $fixture 'fixture-setup.exe'
@@ -23,6 +24,9 @@ function Run-Test($exe,$arguments) {
 }
 function Install-Test {
     if ((Run-Test $setup @('/S')) -ne 0 -or !(Test-Path $key)) { throw 'Test install failed' }
+    if ($BundleBuild -and !(Select-String -LiteralPath "$data\.env" -SimpleMatch "OUTPOST_IMAGE=$panelImage" -Quiet)) {
+        throw 'Setup did not use the expected bundled image'
+    }
     Copy-Item "$app\Uninstall.exe" "$fixture\remove-docker.exe" -Force
 }
 function Remove-Test($choice) {
@@ -52,7 +56,14 @@ if ((Engine volume ls -q --filter "name=^$volume$") -or (Engine ps -aq --filter 
     (Engine image ls -q $project) -or (Engine network ls -q --filter "name=$project")) {
     throw 'Fixture resources already exist'
 }
-foreach ($tag in @($panelImage,$gameImage)) {
+$tags = @($panelImage,$gameImage)
+if ($BundleBuild) {
+    $arch = Engine version --format '{{.Server.Arch}}'
+    $panelImage = "outpost-cloudflare:$BundleBuild-$arch"
+    if (Engine image ls -q $panelImage) { throw 'Bundled release tag already exists. Use a clean Docker host.' }
+    $tags = @($gameImage)
+}
+foreach ($tag in $tags) {
     $tmp = Engine create --network none $BaseImage
     try { Engine commit --change "LABEL test=$tag" $tmp $tag | Out-Null }
     finally { Engine rm -v $tmp | Out-Null }

@@ -86,29 +86,30 @@ if ($Action -eq 'CheckDocker') {
 
 # A public Setup release pins both archives. Never pull private registry tags
 # or accept a different image from a mutable server-side manifest.
-function Import-OutpostPreview {
+function Import-OutpostBundle {
+    # The release builder pins the SHA-256 of the verified preview manifest.
+    $pin = 'OUTPOST_MANIFEST_SHA256'
+    $manifest = Join-Path $PSScriptRoot 'preview.txt'
+    if (!$Setup -or $pin -cnotmatch '^[0-9a-f]{64}$' -or
+        (Get-FileHash -Algorithm SHA256 -LiteralPath $manifest).Hash -ne $pin) {
+        throw 'Missing or damaged Outpost release manifest.'
+    }
     $arch = Invoke-Docker version --format '{{.Server.Arch}}'
-    switch ($arch) {
-        'amd64' { $expected = '1eb521bb5a7f5ba323ed2e873d0a43e564d37030deec35b4d4d9c39286e10344' }
-        'arm64' { $expected = 'ac965853da374157ca9b57ab6a7276da19a4d5101368a4d1cab566670c6d1624' }
-        default { throw 'Outpost requires an AMD64 or ARM64 Linux Docker engine.' }
+    if ($arch -cnotin 'amd64','arm64') { throw 'Use an AMD64 or ARM64 Linux Docker engine.' }
+    $rows = @(Get-Content -LiteralPath $manifest | Where-Object { $_.StartsWith("$arch ") })
+    if ($rows.Count -ne 1 -or $rows[0] -cnotmatch '^(amd64|arm64) ([0-9a-f]{7,40}) ([0-9a-f]{64})$') {
+        throw 'Unexpected release manifest.'
     }
-    $tag = "outpost-cloudflare:3cbd51a-$arch"
-    $uri = "https://outpost.gaksch.net/downloads/outpost-3cbd51a-$arch.tar.gz"
-    $archive = [IO.Path]::GetTempFileName()
-    $ProgressPreference = 'SilentlyContinue'
-    try {
-        Invoke-WebRequest -UseBasicParsing -Uri $uri -OutFile $archive -MaximumRedirection 0 -TimeoutSec 600
-        if ((Get-FileHash -Algorithm SHA256 -LiteralPath $archive).Hash -ne $expected) {
-            throw 'Outpost image checksum mismatch. Download a fresh copy of Setup.'
-        }
-        Invoke-Docker image load --input $archive | Out-Null
-        $platform = Invoke-Docker image inspect --format '{{.Os}}/{{.Architecture}}' $tag
-        if ($platform -ne "linux/$arch") { throw 'Unexpected Outpost image platform.' }
-        return $tag
-    } finally {
-        [IO.File]::Delete($archive)
+    $tag = "outpost-cloudflare:$($Matches[2])-$arch"
+    $expected = $Matches[3]
+    $archive = Join-Path $PSScriptRoot "image-$arch.tar.gz"
+    if ((Get-FileHash -Algorithm SHA256 -LiteralPath $archive).Hash -ne $expected) {
+        throw 'Outpost image checksum mismatch. Download a fresh copy of Setup.'
     }
+    Invoke-Docker image load --input $archive | Out-Null
+    $platform = Invoke-Docker image inspect --format '{{.Os}}/{{.Architecture}}' $tag
+    if ($platform -ne "linux/$arch") { throw 'Unexpected Outpost image platform.' }
+    return $tag
 }
 
 function Invoke-OutpostCompose {
@@ -786,8 +787,8 @@ try {
                 [IO.File]::Open($probe, 'CreateNew', 'Write', 'None').Dispose()
                 [IO.File]::Delete($probe)
             }
-            if ($Image -eq 'outpost-cloudflare:3cbd51a') {
-                $Image = Import-OutpostPreview
+            if ($Image -eq 'outpost-bundled') {
+                $Image = Import-OutpostBundle
             } else {
                 & $docker.Source --context desktop-linux image inspect $Image *> $null
                 if ($LASTEXITCODE -ne 0 -or $Image -eq 'ghcr.io/matthewgaksch/outpost:latest') {
