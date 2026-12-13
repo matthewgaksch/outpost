@@ -60,6 +60,10 @@ type Engine interface {
 	ImageExists(ctx context.Context, ref string) (bool, error)
 	PullImage(ctx context.Context, ref string, onProgress func(string)) error
 	CreateContainer(ctx context.Context, name, serverID string, spec games.ContainerSpec) (string, error)
+	EnsureNetwork(ctx context.Context, name string, labels map[string]string) error
+	ListNetworks(ctx context.Context, label string) ([]string, error)
+	RemoveNetwork(ctx context.Context, name string) error
+	UpdateContainerRestartPolicy(ctx context.Context, id, policy string) error
 	StartContainer(ctx context.Context, id string) error
 	StopContainer(ctx context.Context, id string, timeoutSec int) error
 	KillContainer(ctx context.Context, id string) error
@@ -295,9 +299,93 @@ func (c *HTTPClient) PullImage(ctx context.Context, ref string, onProgress func(
 	return scanner.Err()
 }
 
-func addPortBinding(exposed map[string]struct{}, bindings map[string][]map[string]string, port int, proto string) {
+func (c *HTTPClient) EnsureNetwork(ctx context.Context, name string, labels map[string]string) error {
+	if strings.TrimSpace(name) == "" {
+		return nil
+	}
+	code, err := c.doJSON(ctx, http.MethodGet, "/networks/"+url.PathEscape(name), nil, nil)
+	if err == nil {
+		return nil
+	}
+	if code != http.StatusNotFound {
+		return err
+	}
+	req := map[string]any{
+		"Name":           name,
+		"Driver":         "bridge",
+		"CheckDuplicate": true,
+		"Labels":         networkLabels(labels),
+	}
+	code, err = c.doJSON(ctx, http.MethodPost, "/networks/create", req, nil)
+	if code == http.StatusConflict {
+		return nil
+	}
+	return err
+}
+
+func networkLabels(extra map[string]string) map[string]string {
+	out := map[string]string{"outpost.managed": "true"}
+	for k, v := range extra {
+		out[k] = v
+	}
+	return out
+}
+
+// ListNetworks returns the names of networks carrying label ("key=value").
+func (c *HTTPClient) ListNetworks(ctx context.Context, label string) ([]string, error) {
+	filters, err := json.Marshal(map[string][]string{"label": {label}})
+	if err != nil {
+		return nil, err
+	}
+	var nets []struct {
+		Name string `json:"Name"`
+	}
+	if _, err := c.doJSON(ctx, http.MethodGet, "/networks?filters="+url.QueryEscape(string(filters)), nil, &nets); err != nil {
+		return nil, err
+	}
+	out := make([]string, 0, len(nets))
+	for _, n := range nets {
+		out = append(out, n.Name)
+	}
+	return out, nil
+}
+
+func (c *HTTPClient) RemoveNetwork(ctx context.Context, name string) error {
+	if strings.TrimSpace(name) == "" {
+		return nil
+	}
+	code, err := c.doJSON(ctx, http.MethodDelete, "/networks/"+url.PathEscape(name), nil, nil)
+	if code == http.StatusNotFound {
+		return nil
+	}
+	return err
+}
+
+func (c *HTTPClient) UpdateContainerRestartPolicy(ctx context.Context, id, policy string) error {
+	if strings.TrimSpace(id) == "" {
+		return nil
+	}
+	rp := map[string]any{"Name": "no"}
+	switch strings.TrimSpace(policy) {
+	case "on-failure":
+		rp = map[string]any{"Name": "on-failure", "MaximumRetryCount": 5}
+	case "unless-stopped":
+		rp = map[string]any{"Name": "unless-stopped"}
+	}
+	req := map[string]any{"RestartPolicy": rp}
+	code, err := c.doJSON(ctx, http.MethodPost, "/containers/"+url.PathEscape(id)+"/update", req, nil)
+	if code == http.StatusNotFound {
+		return nil
+	}
+	return err
+}
+
+func addPortBinding(exposed map[string]struct{}, bindings map[string][]map[string]string, hostIP string, port int, proto string) {
 	if port <= 0 {
 		return
+	}
+	if hostIP == "" {
+		hostIP = "0.0.0.0"
 	}
 	if proto == "" {
 		proto = "tcp"
@@ -313,7 +401,7 @@ func addPortBinding(exposed map[string]struct{}, bindings map[string][]map[strin
 		key := pStr + "/" + p
 		exposed[key] = struct{}{}
 		bindings[key] = []map[string]string{
-			{"HostIp": "0.0.0.0", "HostPort": pStr},
+			{"HostIp": hostIP, "HostPort": pStr},
 		}
 	}
 }
@@ -321,20 +409,24 @@ func addPortBinding(exposed map[string]struct{}, bindings map[string][]map[strin
 func (c *HTTPClient) CreateContainer(ctx context.Context, name, serverID string, spec games.ContainerSpec) (string, error) {
 	exposedPorts := map[string]struct{}{}
 	portBindings := map[string][]map[string]string{}
-	addPortBinding(exposedPorts, portBindings, spec.Port, spec.Protocol)
+	addPortBinding(exposedPorts, portBindings, spec.BindAddress, spec.Port, spec.Protocol)
 	for _, ep := range spec.ExtraPorts {
 		if ep.Port == spec.Port && ep.Protocol == spec.Protocol {
 			continue
 		}
-		addPortBinding(exposedPorts, portBindings, ep.Port, ep.Protocol)
+		addPortBinding(exposedPorts, portBindings, spec.BindAddress, ep.Port, ep.Protocol)
 	}
 
 	memBytes := int64(spec.MemoryMB) * 1024 * 1024
 	if memBytes <= 0 {
 		memBytes = 1024 * 1024 * 1024
 	}
-	// Allow a small container overhead above JVM/game heap so OOM killer doesn't trip prematurely
-	memLimit := memBytes + 256*1024*1024
+	overheadMB := spec.MemoryOverheadMB
+	if overheadMB <= 0 {
+		overheadMB = 256
+	}
+	// Allow container overhead above JVM/game heap so OOM killer doesn't trip prematurely
+	memLimit := memBytes + int64(overheadMB)*1024*1024
 	nanoCPUs := int64(spec.CPULimit * 1e9)
 	if nanoCPUs <= 0 {
 		nanoCPUs = 2 * 1e9
@@ -354,6 +446,15 @@ func (c *HTTPClient) CreateContainer(ctx context.Context, name, serverID string,
 				"max-file": "5",
 			},
 		},
+	}
+	if spec.NetworkName != "" {
+		hostConfig["NetworkMode"] = spec.NetworkName
+	}
+	switch spec.RestartPolicy {
+	case "on-failure":
+		hostConfig["RestartPolicy"] = map[string]any{"Name": "on-failure", "MaximumRetryCount": 5}
+	case "unless-stopped":
+		hostConfig["RestartPolicy"] = map[string]any{"Name": "unless-stopped"}
 	}
 	if c.dataVolume == "" {
 		hostConfig["Binds"] = []string{spec.HostDataDir + ":/data"}
@@ -416,6 +517,16 @@ func (c *HTTPClient) CreateContainer(ctx context.Context, name, serverID string,
 	path := "/containers/create?name=" + url.QueryEscape(name)
 	if _, err := c.doJSON(ctx, http.MethodPost, path, payload, &res); err != nil {
 		return "", err
+	}
+	for _, netName := range spec.ExtraNetworks {
+		if netName == "" || netName == spec.NetworkName {
+			continue
+		}
+		body := map[string]any{"Container": res.ID}
+		if _, err := c.doJSON(ctx, http.MethodPost, "/networks/"+url.PathEscape(netName)+"/connect", body, nil); err != nil {
+			_ = c.RemoveContainer(ctx, res.ID, true)
+			return "", fmt.Errorf("connect container to network %s: %w", netName, err)
+		}
 	}
 	return res.ID, nil
 }

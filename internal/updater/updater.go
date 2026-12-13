@@ -268,10 +268,16 @@ func (s *Service) ApplyUpdateUnderLock(ctx context.Context, srv *models.Server) 
 	srv.InstalledBuild = ""
 
 	var engine games.ContainerRunner
+	prepCtx := games.WithContainerUser(ctx, s.cfg.ContainerUser())
 	if s.runtime != nil {
 		engine = s.runtime.Engine()
+		if enriched, perr := s.runtime.PrepareContext(ctx, srv); perr == nil {
+			prepCtx = enriched
+		} else {
+			return perr
+		}
 	}
-	_, err = drv.Prepare(games.WithContainerUser(ctx, s.cfg.ContainerUser()), srv, dataDir, hostDataDir, engine, func(string) {})
+	_, err = drv.Prepare(prepCtx, srv, dataDir, hostDataDir, engine, func(string) {})
 	if err == nil {
 		err = s.cfg.SetContainerDataOwner(dataDir)
 	}

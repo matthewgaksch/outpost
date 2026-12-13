@@ -386,6 +386,10 @@ export function ServerSettingsTab({
   const [maxBackupsInput, setMaxBackupsInput] = useState(String(server.max_backups || 0));
   const [javaVersion, setJavaVersion] = useState(server.java_version);
   const [extraArgs, setExtraArgs] = useState(server.extra_args);
+  const [bindLoopback, setBindLoopback] = useState(Boolean(server.bind_loopback));
+  const [memoryOverheadMB, setMemoryOverheadMB] = useState(server.memory_overhead_mb || 0);
+  const [memoryOverheadInput, setMemoryOverheadInput] = useState(String(server.memory_overhead_mb || 0));
+  const [restartPolicy, setRestartPolicy] = useState(server.restart_policy || '');
   const [autoStart, setAutoStart] = useState(server.auto_start);
   const [saving, setSaving] = useState(false);
   const [reinstallOpen, setReinstallOpen] = useState(false);
@@ -419,6 +423,11 @@ export function ServerSettingsTab({
     setMaxBackupsInput(String(mb));
     setJavaVersion(server.java_version);
     setExtraArgs(server.extra_args);
+    setBindLoopback(Boolean(server.bind_loopback));
+    const ov = server.memory_overhead_mb || 0;
+    setMemoryOverheadMB(ov);
+    setMemoryOverheadInput(String(ov));
+    setRestartPolicy(server.restart_policy || '');
     setAutoStart(server.auto_start);
     setError('');
   }, [
@@ -426,11 +435,14 @@ export function ServerSettingsTab({
     server.name,
     server.port,
     server.protocol,
+    server.bind_loopback,
     server.memory_mb,
+    server.memory_overhead_mb,
     server.cpu_limit,
     server.max_backups,
     server.java_version,
     server.extra_args,
+    server.restart_policy,
     server.auto_start,
     JSON.stringify(server.extra_ports || []),
   ]);
@@ -470,10 +482,13 @@ export function ServerSettingsTab({
       const containerChanged =
         isAdmin &&
         (port !== server.port ||
+          bindLoopback !== Boolean(server.bind_loopback) ||
           memory !== server.memory_mb ||
+          memoryOverheadMB !== (server.memory_overhead_mb || 0) ||
           cpu !== server.cpu_limit ||
           javaVersion !== server.java_version ||
           extraArgs !== server.extra_args ||
+          restartPolicy !== (server.restart_policy || '') ||
           JSON.stringify(cleanedExtra) !== JSON.stringify(server.extra_ports || []));
 
       const payload: Parameters<typeof api.updateServer>[1] = {
@@ -486,11 +501,14 @@ export function ServerSettingsTab({
         }
         payload.port = port;
         payload.extra_ports = cleanedExtra;
+        payload.bind_loopback = server.game === 'velocity' ? false : bindLoopback;
         payload.memory_mb = memory;
+        payload.memory_overhead_mb = memoryOverheadMB;
         payload.cpu_limit = cpu;
         payload.max_backups = maxBackups;
         payload.java_version = javaVersion;
         payload.extra_args = extraArgs;
+        payload.restart_policy = restartPolicy;
       }
       const updated = await api.updateServer(routeId, payload);
       onUpdated(updated);
@@ -807,7 +825,7 @@ export function ServerSettingsTab({
               <div>
                 <label className="block text-xs font-medium text-neutral-300 mb-1.5">Java Version</label>
                 <select
-                  disabled={!isAdmin || !!server.geyser_port}
+                  disabled={!isAdmin || (!!server.geyser_port && server.game !== 'velocity')}
                   value={javaVersion}
                   onChange={(e) => setJavaVersion(e.target.value)}
                   className="w-full bg-[#222226] border border-white/[0.1] rounded-xl px-3.5 py-2.5 text-sm text-white disabled:opacity-50 focus:outline-none focus:border-blue-500"
@@ -832,6 +850,62 @@ export function ServerSettingsTab({
               </div>
             </>
           )}
+
+          <div>
+            <label className="block text-xs font-medium text-neutral-300 mb-1.5">
+              Container Memory Overhead (MiB, 0 = auto)
+            </label>
+            <input
+              type="number"
+              min={0}
+              max={8192}
+              disabled={!isAdmin}
+              value={memoryOverheadInput}
+              onChange={(e) => {
+                const raw = e.target.value;
+                setMemoryOverheadInput(raw);
+                if (raw.trim() === '') return;
+                const parsed = parseInt(raw, 10);
+                if (Number.isFinite(parsed) && parsed >= 0) {
+                  setMemoryOverheadMB(parsed === 0 ? 0 : Math.min(8192, Math.max(256, parsed)));
+                }
+              }}
+              onBlur={() => {
+                const raw = memoryOverheadInput.trim();
+                if (raw === '') {
+                  setMemoryOverheadInput(String(memoryOverheadMB));
+                  return;
+                }
+                const parsed = parseInt(raw, 10);
+                if (!Number.isFinite(parsed) || parsed <= 0) {
+                  setMemoryOverheadMB(0);
+                  setMemoryOverheadInput('0');
+                  return;
+                }
+                const clamped = Math.min(8192, Math.max(256, parsed));
+                setMemoryOverheadMB(clamped);
+                setMemoryOverheadInput(String(clamped));
+              }}
+              className="w-full bg-[#222226] border border-white/[0.1] rounded-xl px-3.5 py-2.5 text-sm text-white disabled:opacity-50 focus:outline-none focus:border-blue-500"
+            />
+            <p className="text-[11px] text-neutral-500 mt-1">
+              Extra container memory above the JVM heap. 0 uses the default of 256 MiB; new Fabric and Forge servers start at 1024 MiB.
+            </p>
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-neutral-300 mb-1.5">Crash Restart Policy</label>
+            <select
+              disabled={!isAdmin}
+              value={restartPolicy}
+              onChange={(e) => setRestartPolicy(e.target.value)}
+              className="w-full bg-[#222226] border border-white/[0.1] rounded-xl px-3.5 py-2.5 text-sm text-white disabled:opacity-50 focus:outline-none focus:border-blue-500"
+            >
+              <option value="">None (manual / Auto-Start only)</option>
+              <option value="on-failure">On failure (up to 5 retries)</option>
+              <option value="unless-stopped">Unless stopped</option>
+            </select>
+          </div>
         </div>
 
         <div className="space-y-2 pt-2 border-t border-white/[0.06]">
@@ -901,10 +975,26 @@ export function ServerSettingsTab({
           )}
         </div>
 
-        <label className="flex items-center gap-2.5 text-xs text-neutral-200 cursor-pointer pt-1">
-          <input type="checkbox" checked={autoStart} onChange={(e) => setAutoStart(e.target.checked)} className="accent-blue-500" />
-          Auto-start on boot
-        </label>
+        <div className="space-y-2.5 pt-1">
+          <label className="flex items-center gap-2.5 text-xs text-neutral-200 cursor-pointer">
+            <input type="checkbox" checked={autoStart} onChange={(e) => setAutoStart(e.target.checked)} className="accent-blue-500" />
+            Auto-start on boot
+          </label>
+          {server.game !== 'velocity' && (
+            <label className="flex items-center gap-2.5 text-xs text-neutral-200 cursor-pointer">
+              <input
+                type="checkbox"
+                disabled={!isAdmin}
+                checked={bindLoopback}
+                onChange={(e) => setBindLoopback(e.target.checked)}
+                className="accent-blue-500"
+              />
+              <span>
+                Bind port to <code className="font-mono text-neutral-300">127.0.0.1</code> only (recommended for Velocity backends)
+              </span>
+            </label>
+          )}
+        </div>
 
         {isAdmin && resourceWarnings.length > 0 && (
           <div className="space-y-2">

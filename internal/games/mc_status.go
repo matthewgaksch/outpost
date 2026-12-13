@@ -35,7 +35,7 @@ func QueryMinecraftPlayerCount(ctx context.Context, game, addr string) *Minecraf
 	if game == "minecraft-bedrock" {
 		return queryBedrockPlayerCount(conn)
 	}
-	if game == "minecraft-java" {
+	if game == "minecraft-java" || game == "velocity" {
 		host, port, _ := net.SplitHostPort(addr)
 		return queryJavaPlayerCount(conn, host, port)
 	}

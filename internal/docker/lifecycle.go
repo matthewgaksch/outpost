@@ -140,6 +140,181 @@ func (m *Manager) StartWithStagedCrossplayLocked(ctx context.Context, srv *model
 	})
 }
 
+// PrepareContext enriches ctx with container user and proxy routing/secret context
+// so both server startup and updates write consistent proxy configurations.
+func (m *Manager) PrepareContext(ctx context.Context, srv *models.Server) (context.Context, error) {
+	prepCtx := games.WithContainerUser(ctx, m.cfg.ContainerUser())
+	if srv == nil || m.db == nil {
+		return prepCtx, nil
+	}
+	if srv.Game == "velocity" {
+		secret := srv.ProxySecret
+		if secret == "" {
+			cand, err := games.GenerateProxySecret()
+			if err != nil {
+				return nil, err
+			}
+			secret, err = m.db.EnsureProxySecret(srv.ID, cand)
+			if err != nil {
+				return nil, fmt.Errorf("ensure proxy secret: %w", err)
+			}
+			srv.ProxySecret = secret
+		}
+		routes, err := m.db.ListProxyRoutes(srv.ID)
+		if err != nil {
+			return nil, fmt.Errorf("load proxy routes: %w", err)
+		}
+		targets := make([]games.ProxyRouteTarget, 0, len(routes))
+		var nets []string
+		for _, r := range routes {
+			addr := r.TargetAddress
+			if r.BackendServerID != "" {
+				backend, err := m.db.GetServer(r.BackendServerID)
+				if err != nil || backend == nil {
+					continue
+				}
+				addr = fmt.Sprintf("%s:%d", containerName(backend.ID), backend.Port)
+				nets = append(nets, games.ProxyBackendNetworkName(srv.ShortID, backend.ShortID))
+			}
+			if addr == "" {
+				continue
+			}
+			targets = append(targets, games.ProxyRouteTarget{
+				Name:            r.Name,
+				BackendServerID: r.BackendServerID,
+				Address:         addr,
+				Domains:         r.Domains,
+				IsDefault:       r.IsDefault,
+			})
+		}
+		pc := games.ProxyContext{Secret: secret, Routes: targets}
+		if len(nets) > 0 {
+			pc.NetworkName = nets[0]
+			pc.ExtraNetworks = nets[1:]
+		}
+		prepCtx = games.WithProxyContext(prepCtx, pc)
+	} else if srv.Game == "minecraft-java" && srv.ProxyID != "" {
+		proxy, err := m.db.GetServer(srv.ProxyID)
+		if err == nil && proxy != nil {
+			secret := proxy.ProxySecret
+			if secret == "" {
+				cand, cerr := games.GenerateProxySecret()
+				if cerr != nil {
+					return nil, cerr
+				}
+				secret, err = m.db.EnsureProxySecret(proxy.ID, cand)
+				if err != nil {
+					return nil, fmt.Errorf("ensure parent proxy secret: %w", err)
+				}
+			}
+			prepCtx = games.WithBackendProxyContext(prepCtx, games.BackendProxyContext{
+				ProxyID:      proxy.ID,
+				ProxyShortID: proxy.ShortID,
+				ProxySecret:  secret,
+				NetworkName:  games.ProxyBackendNetworkName(proxy.ShortID, srv.ShortID),
+				HasGeyser:    proxy.GeyserPort != 0,
+				ProxyDataDir: m.cfg.ServerDataDir(proxy.ID),
+			})
+		}
+	}
+	return prepCtx, nil
+}
+
+// proxyNetworkLabel marks every per-backend network created for one proxy so
+// stale ones can be found and removed later.
+func proxyNetworkLabel(proxyShortID string) (string, string) {
+	return "outpost.proxy", proxyShortID
+}
+
+// ensureContainerNetworks creates the networks a container joins. For a Velocity
+// proxy it also removes networks for backends that are no longer linked, and the
+// legacy shared network; Docker refuses to remove one still in use, which is fine.
+func (m *Manager) ensureContainerNetworks(ctx context.Context, srv *models.Server, spec *games.ContainerSpec) error {
+	var labels map[string]string
+	proxyShort := ""
+	if srv.Game == "velocity" {
+		proxyShort = srv.ShortID
+	} else if srv.ProxyID != "" {
+		if proxy, err := m.db.GetServer(srv.ProxyID); err == nil && proxy != nil {
+			proxyShort = proxy.ShortID
+		}
+	}
+	if proxyShort != "" {
+		k, v := proxyNetworkLabel(proxyShort)
+		labels = map[string]string{k: v}
+	}
+	wanted := map[string]bool{}
+	for _, n := range append([]string{spec.NetworkName}, spec.ExtraNetworks...) {
+		if n == "" || wanted[n] {
+			continue
+		}
+		wanted[n] = true
+		if err := m.engine.EnsureNetwork(ctx, n, labels); err != nil {
+			return fmt.Errorf("network %s: %w", n, err)
+		}
+	}
+	if srv.Game == "velocity" {
+		k, v := proxyNetworkLabel(srv.ShortID)
+		if existing, err := m.engine.ListNetworks(ctx, k+"="+v); err == nil {
+			for _, n := range existing {
+				if !wanted[n] {
+					_ = m.engine.RemoveNetwork(ctx, n)
+				}
+			}
+		}
+		_ = m.engine.RemoveNetwork(ctx, games.LegacyProxyNetworkName(srv.ShortID))
+	} else if srv.ShortID != "" {
+		// A backend that was unlinked, or moved to another proxy, stays on its
+		// old private network until it restarts; drop that network now.
+		if existing, err := m.engine.ListNetworks(ctx, "outpost.managed=true"); err == nil {
+			for _, n := range existing {
+				if !wanted[n] && isBackendNetworkOf(n, srv.ShortID) {
+					_ = m.engine.RemoveNetwork(ctx, n)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// isBackendNetworkOf reports whether name is a per-backend proxy network
+// ("outpost-proxy-<proxy>-<backend>") for the given backend.
+func isBackendNetworkOf(name, backendShortID string) bool {
+	rest, ok := strings.CutPrefix(name, "outpost-proxy-")
+	if !ok {
+		return false
+	}
+	proxyShort, backend, ok := strings.Cut(rest, "-")
+	return ok && proxyShort != "" && backend == backendShortID
+}
+
+// RemoveProxyNetwork removes every network belonging to a deleted proxy.
+func (m *Manager) RemoveProxyNetwork(ctx context.Context, shortID string) error {
+	if strings.TrimSpace(shortID) == "" {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	k, v := proxyNetworkLabel(shortID)
+	if nets, err := m.engine.ListNetworks(ctx, k+"="+v); err == nil {
+		for _, n := range nets {
+			_ = m.engine.RemoveNetwork(ctx, n)
+		}
+	}
+	return m.engine.RemoveNetwork(ctx, games.LegacyProxyNetworkName(shortID))
+}
+
+// RemoveBackendNetwork removes the private network between a proxy and a
+// backend that was unlinked. It fails harmlessly while a container still uses
+// it; the proxy's next start removes it then.
+func (m *Manager) RemoveBackendNetwork(ctx context.Context, proxyShortID, backendShortID string) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	_ = m.engine.RemoveNetwork(ctx, games.ProxyBackendNetworkName(proxyShortID, backendShortID))
+}
+
 func (m *Manager) startLocked(ctx context.Context, srv *models.Server, recoverData bool) error {
 	if ctx == nil {
 		ctx = m.DetachedContext()
@@ -174,7 +349,15 @@ func (m *Manager) startLocked(ctx context.Context, srv *models.Server, recoverDa
 	m.updateStatus(srv, rt, "installing")
 	rt.appendLog(fmt.Sprintf("[Outpost] Starting %s (%s %s)...", srv.Name, srv.Variant, srv.Version))
 
-	prepCtx := games.WithContainerUser(ctx, m.cfg.ContainerUser())
+	// Configuration is regenerated from this moment, so only changes marked
+	// before it are applied by this start.
+	prepareStartedAt := time.Now()
+	prepCtx, err := m.PrepareContext(ctx, srv)
+	if err != nil {
+		rt.appendLog("[Outpost] Proxy preparation failed: " + err.Error())
+		m.updateStatus(srv, rt, "error")
+		return err
+	}
 	dataDir := m.cfg.ServerDataDir(srv.ID)
 	hostDataDir := m.cfg.HostServerDataDir(srv.ID)
 	if recoverData {
@@ -212,7 +395,18 @@ func (m *Manager) startLocked(ctx context.Context, srv *models.Server, recoverDa
 	if spec.User == "" {
 		spec.User = m.cfg.ContainerUser()
 	}
-	if srv.GeyserPort != 0 && strings.TrimSpace(m.cfg.PublicHost) != "" {
+	// A Velocity proxy is the players' entry point; never hide it on loopback,
+	// even if an older panel version saved that setting.
+	if srv.BindLoopback && spec.BindAddress == "" && srv.Game != "velocity" {
+		spec.BindAddress = "127.0.0.1"
+	}
+	if srv.MemoryOverheadMB > 0 {
+		spec.MemoryOverheadMB = srv.MemoryOverheadMB
+	}
+	if spec.RestartPolicy == "" && srv.RestartPolicy != "" {
+		spec.RestartPolicy = srv.RestartPolicy
+	}
+	if srv.GeyserPort != 0 && srv.Game != "velocity" && strings.TrimSpace(m.cfg.PublicHost) != "" {
 		spec.Cmd = slices.Insert(spec.Cmd, 1, "-DgeyserAdvertiseAddresses="+strings.TrimSpace(m.cfg.PublicHost))
 	}
 	spec.ExtraPorts = mergeExtraPorts(spec.Port, spec.Protocol, spec.ExtraPorts, srv.ExtraPorts)
@@ -248,6 +442,14 @@ func (m *Manager) startLocked(ctx context.Context, srv *models.Server, recoverDa
 		}
 	}
 
+	// Networks are set up after the old container is gone, so a proxy can drop
+	// networks for backends that were unlinked.
+	if err := m.ensureContainerNetworks(ctx, srv, spec); err != nil {
+		rt.appendLog("[Outpost] Docker network failed: " + err.Error())
+		m.updateStatus(srv, rt, "error")
+		return err
+	}
+
 	cid, err := m.engine.CreateContainer(ctx, name, srv.ID, *spec)
 	if err != nil {
 		rt.appendLog("[Outpost] Failed to create container: " + err.Error())
@@ -271,6 +473,11 @@ func (m *Manager) startLocked(ctx context.Context, srv *models.Server, recoverDa
 		m.cleanupFailedStart(rt, cid)
 		m.updateStatus(srv, rt, "error")
 		return err
+	}
+	if m.db != nil {
+		if err := m.db.ClearRestartPending(srv.ID, prepareStartedAt); err != nil {
+			log.Printf("clear pending restart for %s: %v", srv.Name, err)
+		}
 	}
 	m.armStartingFallback(srv, rt, cid)
 	return nil
@@ -609,7 +816,7 @@ func (m *Manager) finishAttach(srv *models.Server, rt *serverRuntime, drv games.
 	rt.setPending(nil, nil)
 	m.cancelStarting(rt)
 	m.updateStatus(srv, rt, "offline")
-	if !wasStopping && srv != nil && srv.AutoStart && !m.shutting.Load() {
+	if !wasStopping && srv != nil && (srv.AutoStart || srv.RestartPolicy != "") && !m.shutting.Load() {
 		srvCopy := *srv
 		go m.autoStartWithBackoff(&srvCopy)
 	}
@@ -627,21 +834,48 @@ func (m *Manager) autoStartWithBackoff(srv *models.Server) {
 			return
 		}
 		fresh, err := m.db.GetServer(srv.ID)
-		if err != nil || fresh == nil || !fresh.AutoStart {
+		if err != nil || fresh == nil || (!fresh.AutoStart && fresh.RestartPolicy == "") {
 			return
 		}
-		st := m.GetStatus(fresh.ID)
-		if st == "running" || st == "starting" || st == "installing" || st == "stopping" {
+		done := false
+		lockErr := m.WithServerLock(fresh.ID, func() error {
+			st := m.GetStatus(fresh.ID)
+			if st == "running" || st == "starting" || st == "installing" || st == "stopping" {
+				done = true
+				return nil
+			}
+			running, ierr := m.ContainerRunning(context.Background(), fresh)
+			if ierr != nil {
+				done = true
+				return ierr
+			}
+			if running {
+				if fresh.RestartPolicy != "" {
+					cid := fresh.ContainerID
+					if cid == "" {
+						cid = containerName(fresh.ID)
+					}
+					rt := m.getOrCreateRuntime(fresh)
+					drv, _ := m.games.Get(fresh.Game)
+					if aerr := m.attachAndMonitor(m.DetachedContext(), fresh, rt, drv, cid); aerr == nil {
+						m.updateStatus(fresh, rt, "running")
+					}
+				}
+				done = true
+				return nil
+			}
+			if !fresh.AutoStart {
+				return nil
+			}
+			if serr := m.StartLocked(m.DetachedContext(), fresh); serr == nil {
+				done = true
+			} else {
+				log.Printf("auto-start %s attempt %d: %v", fresh.Name, attempt+1, serr)
+			}
+			return nil
+		})
+		if errors.Is(lockErr, ErrServerDeleted) || done {
 			return
-		}
-		running, ierr := m.ContainerRunning(context.Background(), fresh)
-		if ierr != nil || running {
-			return
-		}
-		if err := m.Start(m.DetachedContext(), fresh); err == nil {
-			return
-		} else {
-			log.Printf("auto-start %s attempt %d: %v", fresh.Name, attempt+1, err)
 		}
 	}
 }
@@ -701,6 +935,10 @@ func (m *Manager) StopLocked(ctx context.Context, srv *models.Server) error {
 	}
 
 	m.updateStatus(srv, rt, "stopping")
+	if srv.RestartPolicy != "" {
+		// Disable Docker auto-restart before graceful stdin stop so exit code 0 doesn't respawn.
+		_ = m.engine.UpdateContainerRestartPolicy(context.Background(), cid, "")
+	}
 	stopCmd := ""
 	var drv games.Driver
 	if d, err := m.games.Get(srv.Game); err == nil {
@@ -1218,5 +1456,57 @@ func (m *Manager) updateStatus(srv *models.Server, rt *serverRuntime, status str
 	}
 	if srv != nil {
 		_ = m.db.UpdateServerState(srv.ID, status, cid)
+		if status == "running" && srv.Game == "velocity" && srv.GeyserPort != 0 {
+			go m.syncProxyFloodgateKeys(srv.ID)
+		}
+	}
+}
+
+// syncProxyFloodgateKeys copies a running Velocity proxy's Floodgate key to its
+// linked Paper/Purpur backends, so Bedrock players can join without a manual
+// sync. Floodgate creates key.pem on the proxy's first start; a backend that is
+// already running only loads the new key after a restart, so it is flagged.
+// Offline backends pick the key up on their next start anyway.
+func (m *Manager) syncProxyFloodgateKeys(proxyID string) {
+	if m.db == nil {
+		return
+	}
+	proxy, err := m.db.GetServer(proxyID)
+	if err != nil || proxy == nil {
+		return
+	}
+	proxyDir := m.cfg.ServerDataDir(proxy.ID)
+	if !games.HasFloodgateKey(proxyDir) {
+		return
+	}
+	backends, err := m.db.ListServersByProxy(proxy.ID)
+	if err != nil {
+		return
+	}
+	for _, b := range backends {
+		if v := strings.ToLower(strings.TrimSpace(b.Variant)); v != "paper" && v != "purpur" {
+			continue
+		}
+		backendDir := m.cfg.ServerDataDir(b.ID)
+		changed := false
+		err := m.WithServerLock(b.ID, func() error {
+			if games.FloodgateKeyMatches(proxyDir, backendDir) {
+				return nil
+			}
+			if _, err := games.SyncFloodgateKey(proxyDir, backendDir); err != nil {
+				return err
+			}
+			changed = true
+			return m.cfg.SetContainerDataOwner(backendDir)
+		})
+		if err != nil {
+			log.Printf("sync Floodgate key from %s to %s: %v", proxy.Name, b.Name, err)
+			continue
+		}
+		if changed {
+			if st := m.GetStatus(b.ID); st == "running" || st == "starting" {
+				_ = m.db.MarkRestartPending("Floodgate key updated from Velocity proxy "+proxy.Name, b.ID)
+			}
+		}
 	}
 }

@@ -202,8 +202,10 @@ export function CreateServerPage({
 
   const gameMeta = games.find((g) => g.id === selectedGameId) || games[0];
   const isMCJava = gameMeta?.id === 'minecraft-java';
+  const isVelocity = gameMeta?.id === 'velocity';
+  const isProxyCrossplay = isVelocity && crossplay;
   const crossplayGame = games.find((game) => game.crossplay_version);
-  const crossplayVersion = crossplay ? gameMeta?.crossplay_version : undefined;
+  const crossplayVersion = crossplay && isMCJava ? gameMeta?.crossplay_version : undefined;
   const selectedVersion = crossplayVersion || version;
   const needsEULA = gameMeta?.id === 'minecraft-java' || gameMeta?.id === 'minecraft-bedrock';
 
@@ -253,6 +255,7 @@ export function CreateServerPage({
     setConfigValues(defaults);
     setConfigFilter('');
     setExtraPorts(gameMeta.default_extra_ports ? gameMeta.default_extra_ports.map((p) => ({ ...p })) : []);
+    setCrossplay(false);
     setJavaVersion('');
     setExtraArgs('');
     setQueuedMods([]);
@@ -431,7 +434,7 @@ export function CreateServerPage({
         memory_mb: memory,
         cpu_limit: cpu,
         max_backups: maxBackups,
-        java_version: gameMeta.supports_java && !crossplay ? javaVersion : '',
+        java_version: gameMeta.supports_java && (isVelocity || !crossplay) ? javaVersion : '',
         extra_args: gameMeta.supports_java ? extraArgs : '',
         auto_update: autoUpdate,
         auto_start: autoStart,
@@ -524,7 +527,7 @@ export function CreateServerPage({
   const prevStep = steps[stepIndex - 1]?.id;
   const nextStep = steps[stepIndex + 1]?.id;
 
-  const minecraftGames = ['minecraft-java', 'minecraft-bedrock']
+  const minecraftGames = ['minecraft-java', 'minecraft-bedrock', 'velocity']
     .map((id) => games.find((g) => g.id === id))
     .filter((g): g is GameMetadata => Boolean(g));
   const otherGames = games.filter((g) => !minecraftGames.includes(g));
@@ -675,6 +678,25 @@ export function CreateServerPage({
                   </div>
                 )}
               </div>
+
+              {isVelocity && (
+                <div className="rounded-xl border border-white/[0.08] bg-[#222226] p-4 space-y-2">
+                  <label className="flex items-start gap-2.5 cursor-pointer text-xs text-neutral-200">
+                    <input
+                      type="checkbox"
+                      checked={crossplay}
+                      onChange={(e) => setCrossplay(e.target.checked)}
+                      className="w-4 h-4 mt-0.5 accent-blue-500"
+                    />
+                    <div>
+                      <div className="font-semibold text-white">Enable Bedrock cross-play (Geyser-Velocity + Floodgate)</div>
+                      <div className="text-neutral-400 mt-0.5">
+                        Installs Geyser and Floodgate on the Velocity proxy and allocates a Bedrock TCP + UDP port automatically.
+                      </div>
+                    </div>
+                  </label>
+                </div>
+              )}
 
               {crossplayVersion ? (
                 <div className="space-y-3">
@@ -1108,8 +1130,8 @@ export function CreateServerPage({
                         <Coffee className="w-3.5 h-3.5 text-neutral-400" /> Java Runtime
                       </label>
                       <select
-                        value={crossplay ? '' : javaVersion}
-                        disabled={crossplay}
+                        value={crossplay && !isVelocity ? '' : javaVersion}
+                        disabled={crossplay && !isVelocity}
                         onChange={(e) => setJavaVersion(e.target.value)}
                         className="w-full bg-[#222226] border border-white/[0.1] rounded-xl px-3.5 py-2.5 text-sm text-white focus:outline-none focus:border-blue-500"
                       >
@@ -1702,7 +1724,7 @@ export function CreateServerPage({
                   <div className="bg-[#222226] border border-white/[0.06] rounded-xl p-3">
                     <div className="text-neutral-400 text-[11px]">Software & Version</div>
                     <div className="font-semibold text-white mt-0.5 capitalize truncate">
-                      {crossplay ? 'Java + Bedrock' : gameMeta.short_name} · {variant} ({selectedVersion || 'latest'})
+                      {isProxyCrossplay ? 'Velocity + Bedrock' : crossplay ? 'Java + Bedrock' : gameMeta.short_name} · {variant} ({selectedVersion || 'latest'})
                     </div>
                   </div>
                   <div className="bg-[#222226] border border-white/[0.06] rounded-xl p-3">

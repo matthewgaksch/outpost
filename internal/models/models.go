@@ -31,31 +31,49 @@ type User struct {
 }
 
 type Server struct {
-	ID             string           `json:"id"`
-	ShortID        string           `json:"short_id"`
-	Name           string           `json:"name"`
-	Game           string           `json:"game"`
-	Variant        string           `json:"variant"`
-	Version        string           `json:"version"`
-	InstalledBuild string           `json:"installed_build"`
-	LatestBuild    string           `json:"latest_build"`
-	AutoUpdate     bool             `json:"auto_update"`
-	AutoStart      bool             `json:"auto_start"`
-	Port           int              `json:"port"`
-	Protocol       string           `json:"protocol"`
-	ExtraPorts     []PortAllocation `json:"extra_ports"`
-	GeyserPort     int              `json:"geyser_port,omitempty"`
-	MemoryMB       int              `json:"memory_mb"`
-	CPULimit       float64          `json:"cpu_limit"`
-	MaxBackups     int              `json:"max_backups"`
-	JavaVersion    string           `json:"java_version"`
-	ExtraArgs      string           `json:"extra_args"`
-	EnvJSON        string           `json:"env_json"`
-	ContainerID    string           `json:"container_id"`
-	Status         string           `json:"status"`
-	OwnerID        string           `json:"owner_id"`
-	CreatedAt      time.Time        `json:"created_at"`
-	UpdatedAt      time.Time        `json:"updated_at"`
+	ID               string           `json:"id"`
+	ShortID          string           `json:"short_id"`
+	Name             string           `json:"name"`
+	Game             string           `json:"game"`
+	Variant          string           `json:"variant"`
+	Version          string           `json:"version"`
+	InstalledBuild   string           `json:"installed_build"`
+	LatestBuild      string           `json:"latest_build"`
+	AutoUpdate       bool             `json:"auto_update"`
+	AutoStart        bool             `json:"auto_start"`
+	Port             int              `json:"port"`
+	Protocol         string           `json:"protocol"`
+	ExtraPorts       []PortAllocation `json:"extra_ports"`
+	GeyserPort       int              `json:"geyser_port,omitempty"`
+	ProxyID          string           `json:"proxy_id,omitempty"`
+	ProxySecret      string           `json:"-"`
+	BindLoopback     bool             `json:"bind_loopback,omitempty"`
+	MemoryMB         int              `json:"memory_mb"`
+	MemoryOverheadMB int              `json:"memory_overhead_mb,omitempty"`
+	CPULimit         float64          `json:"cpu_limit"`
+	MaxBackups       int              `json:"max_backups"`
+	JavaVersion      string           `json:"java_version"`
+	ExtraArgs        string           `json:"extra_args"`
+	RestartPolicy    string           `json:"restart_policy,omitempty"`
+	EnvJSON          string           `json:"env_json"`
+	ContainerID      string           `json:"container_id"`
+	Status           string           `json:"status"`
+	OwnerID          string           `json:"owner_id"`
+	CreatedAt        time.Time        `json:"created_at"`
+	UpdatedAt        time.Time        `json:"updated_at"`
+}
+
+type ProxyRoute struct {
+	ID              string    `json:"id"`
+	ProxyID         string    `json:"proxy_id"`
+	Name            string    `json:"name"`
+	BackendServerID string    `json:"backend_server_id,omitempty"`
+	TargetAddress   string    `json:"target_address,omitempty"`
+	Domains         []string  `json:"domains"`
+	IsDefault       bool      `json:"is_default"`
+	SortOrder       int       `json:"sort_order"`
+	CreatedAt       time.Time `json:"created_at"`
+	UpdatedAt       time.Time `json:"updated_at"`
 }
 
 type ServerPermission struct {

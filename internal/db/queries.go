@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -11,8 +12,10 @@ import (
 )
 
 var (
-	ErrNotFound  = errors.New("not found")
-	ErrSlugTaken = errors.New("public page slug already in use")
+	ErrNotFound           = errors.New("not found")
+	ErrSlugTaken          = errors.New("public page slug already in use")
+	ErrBackendUnavailable = errors.New("backend server is unavailable for proxy linking")
+	ErrInvalidRouteOrder  = errors.New("route order must list every route of this proxy exactly once")
 )
 
 // --- Users ---
@@ -177,40 +180,38 @@ func (d *DB) CreateServer(s *models.Server) error {
 	_, err = d.sql.Exec(
 		`INSERT INTO servers (
 			id, short_id, name, game, variant, version, installed_build, latest_build,
-			auto_update, auto_start, port, protocol, extra_ports_json, geyser_port, memory_mb, cpu_limit, max_backups,
-			java_version, extra_args, env_json, container_id, status, owner_id, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			auto_update, auto_start, port, protocol, extra_ports_json, geyser_port,
+			proxy_id, proxy_secret, bind_loopback, memory_mb, memory_overhead_mb, cpu_limit, max_backups,
+			java_version, extra_args, restart_policy, env_json, container_id, status, owner_id, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		s.ID, s.ShortID, s.Name, s.Game, s.Variant, s.Version, s.InstalledBuild, s.LatestBuild,
-		boolToInt(s.AutoUpdate), boolToInt(s.AutoStart), s.Port, s.Protocol, string(extraJSON), s.GeyserPort, s.MemoryMB, s.CPULimit, s.MaxBackups,
-		s.JavaVersion, s.ExtraArgs, s.EnvJSON, s.ContainerID, s.Status, s.OwnerID, s.CreatedAt, s.UpdatedAt,
+		boolToInt(s.AutoUpdate), boolToInt(s.AutoStart), s.Port, s.Protocol, string(extraJSON), s.GeyserPort,
+		s.ProxyID, s.ProxySecret, boolToInt(s.BindLoopback), s.MemoryMB, s.MemoryOverheadMB, s.CPULimit, s.MaxBackups,
+		s.JavaVersion, s.ExtraArgs, s.RestartPolicy, s.EnvJSON, s.ContainerID, s.Status, s.OwnerID, s.CreatedAt, s.UpdatedAt,
 	)
 	return err
 }
 
+const serverColumns = `id, short_id, name, game, variant, version, installed_build, latest_build,
+	auto_update, auto_start, port, protocol, extra_ports_json, geyser_port,
+	proxy_id, proxy_secret, bind_loopback, memory_mb, memory_overhead_mb, cpu_limit, max_backups,
+	java_version, extra_args, restart_policy, env_json, container_id, status, owner_id, created_at, updated_at`
+
 func (d *DB) GetServer(id string) (*models.Server, error) {
 	return d.scanServer(d.sql.QueryRow(
-		`SELECT id, short_id, name, game, variant, version, installed_build, latest_build,
-		        auto_update, auto_start, port, protocol, extra_ports_json, geyser_port, memory_mb, cpu_limit, max_backups,
-		        java_version, extra_args, env_json, container_id, status, owner_id, created_at, updated_at
-		 FROM servers WHERE id = ?`, id,
+		`SELECT `+serverColumns+` FROM servers WHERE id = ?`, id,
 	))
 }
 
 func (d *DB) GetServerByShortID(shortID string) (*models.Server, error) {
 	return d.scanServer(d.sql.QueryRow(
-		`SELECT id, short_id, name, game, variant, version, installed_build, latest_build,
-		        auto_update, auto_start, port, protocol, extra_ports_json, geyser_port, memory_mb, cpu_limit, max_backups,
-		        java_version, extra_args, env_json, container_id, status, owner_id, created_at, updated_at
-		 FROM servers WHERE short_id = ?`, shortID,
+		`SELECT `+serverColumns+` FROM servers WHERE short_id = ?`, shortID,
 	))
 }
 
 func (d *DB) ListServers() ([]models.Server, error) {
 	rows, err := d.sql.Query(
-		`SELECT id, short_id, name, game, variant, version, installed_build, latest_build,
-		        auto_update, auto_start, port, protocol, extra_ports_json, geyser_port, memory_mb, cpu_limit, max_backups,
-		        java_version, extra_args, env_json, container_id, status, owner_id, created_at, updated_at
-		 FROM servers ORDER BY created_at DESC`,
+		`SELECT ` + serverColumns + ` FROM servers ORDER BY created_at DESC`,
 	)
 	if err != nil {
 		return nil, err
@@ -222,8 +223,9 @@ func (d *DB) ListServers() ([]models.Server, error) {
 func (d *DB) ListServersForUser(userID string) ([]models.Server, error) {
 	rows, err := d.sql.Query(
 		`SELECT DISTINCT s.id, s.short_id, s.name, s.game, s.variant, s.version, s.installed_build, s.latest_build,
-		        s.auto_update, s.auto_start, s.port, s.protocol, s.extra_ports_json, s.geyser_port, s.memory_mb, s.cpu_limit, s.max_backups,
-		        s.java_version, s.extra_args, s.env_json, s.container_id, s.status, s.owner_id, s.created_at, s.updated_at
+		        s.auto_update, s.auto_start, s.port, s.protocol, s.extra_ports_json, s.geyser_port,
+		        s.proxy_id, s.proxy_secret, s.bind_loopback, s.memory_mb, s.memory_overhead_mb, s.cpu_limit, s.max_backups,
+		        s.java_version, s.extra_args, s.restart_policy, s.env_json, s.container_id, s.status, s.owner_id, s.created_at, s.updated_at
 		 FROM servers s
 		 LEFT JOIN server_permissions sp ON sp.server_id = s.id AND sp.user_id = ?
 		 WHERE s.owner_id = ? OR sp.user_id IS NOT NULL
@@ -250,7 +252,7 @@ func (d *DB) EnableCrossplay(s *models.Server, allocation models.PortAllocation)
 	}
 	now := time.Now().UTC()
 	result, err := d.sql.Exec(`UPDATE servers SET geyser_port=?,extra_ports_json=?,updated_at=?
-      WHERE id=? AND game=? AND variant=? AND version=? AND port=? AND geyser_port=0 AND extra_ports_json=?`,
+      WHERE id=? AND game=? AND variant=? AND version=? AND port=? AND geyser_port=0 AND proxy_id='' AND extra_ports_json=?`,
 		allocation.Port, string(data), now, s.ID, s.Game, s.Variant, s.Version, s.Port, string(previous))
 	if err != nil {
 		return err
@@ -278,12 +280,14 @@ func (d *DB) UpdateServer(s *models.Server) error {
 	res, err := d.sql.Exec(
 		`UPDATE servers SET
 			name = ?, game = ?, variant = ?, version = ?, installed_build = ?, latest_build = ?,
-			auto_update = ?, auto_start = ?, port = ?, protocol = ?, extra_ports_json = ?, geyser_port = ?, memory_mb = ?, cpu_limit = ?, max_backups = ?,
-			java_version = ?, extra_args = ?, env_json = ?, updated_at = ?
+			auto_update = ?, auto_start = ?, port = ?, protocol = ?, extra_ports_json = ?, geyser_port = ?,
+			proxy_id = ?, proxy_secret = ?, bind_loopback = ?, memory_mb = ?, memory_overhead_mb = ?, cpu_limit = ?, max_backups = ?,
+			java_version = ?, extra_args = ?, restart_policy = ?, env_json = ?, updated_at = ?
 		 WHERE id = ?`,
 		s.Name, s.Game, s.Variant, s.Version, s.InstalledBuild, s.LatestBuild,
-		boolToInt(s.AutoUpdate), boolToInt(s.AutoStart), s.Port, s.Protocol, string(extraJSON), s.GeyserPort, s.MemoryMB, s.CPULimit, s.MaxBackups,
-		s.JavaVersion, s.ExtraArgs, s.EnvJSON, s.UpdatedAt, s.ID,
+		boolToInt(s.AutoUpdate), boolToInt(s.AutoStart), s.Port, s.Protocol, string(extraJSON), s.GeyserPort,
+		s.ProxyID, s.ProxySecret, boolToInt(s.BindLoopback), s.MemoryMB, s.MemoryOverheadMB, s.CPULimit, s.MaxBackups,
+		s.JavaVersion, s.ExtraArgs, s.RestartPolicy, s.EnvJSON, s.UpdatedAt, s.ID,
 	)
 	if err != nil {
 		return err
@@ -397,12 +401,13 @@ func (d *DB) IsPortInUse(port int, protocol, excludeServerID string) (bool, erro
 
 func (d *DB) scanServer(row *sql.Row) (*models.Server, error) {
 	var s models.Server
-	var autoUpdate, autoStart int
+	var autoUpdate, autoStart, bindLoopback int
 	var extraJSON string
 	err := row.Scan(
 		&s.ID, &s.ShortID, &s.Name, &s.Game, &s.Variant, &s.Version, &s.InstalledBuild, &s.LatestBuild,
-		&autoUpdate, &autoStart, &s.Port, &s.Protocol, &extraJSON, &s.GeyserPort, &s.MemoryMB, &s.CPULimit, &s.MaxBackups,
-		&s.JavaVersion, &s.ExtraArgs, &s.EnvJSON, &s.ContainerID, &s.Status, &s.OwnerID, &s.CreatedAt, &s.UpdatedAt,
+		&autoUpdate, &autoStart, &s.Port, &s.Protocol, &extraJSON, &s.GeyserPort,
+		&s.ProxyID, &s.ProxySecret, &bindLoopback, &s.MemoryMB, &s.MemoryOverheadMB, &s.CPULimit, &s.MaxBackups,
+		&s.JavaVersion, &s.ExtraArgs, &s.RestartPolicy, &s.EnvJSON, &s.ContainerID, &s.Status, &s.OwnerID, &s.CreatedAt, &s.UpdatedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
@@ -412,6 +417,7 @@ func (d *DB) scanServer(row *sql.Row) (*models.Server, error) {
 	}
 	s.AutoUpdate = autoUpdate != 0
 	s.AutoStart = autoStart != 0
+	s.BindLoopback = bindLoopback != 0
 	s.ExtraPorts = []models.PortAllocation{}
 	if extraJSON != "" {
 		_ = json.Unmarshal([]byte(extraJSON), &s.ExtraPorts)
@@ -423,22 +429,371 @@ func (d *DB) scanServers(rows *sql.Rows) ([]models.Server, error) {
 	var out []models.Server
 	for rows.Next() {
 		var s models.Server
-		var autoUpdate, autoStart int
+		var autoUpdate, autoStart, bindLoopback int
 		var extraJSON string
 		if err := rows.Scan(
 			&s.ID, &s.ShortID, &s.Name, &s.Game, &s.Variant, &s.Version, &s.InstalledBuild, &s.LatestBuild,
-			&autoUpdate, &autoStart, &s.Port, &s.Protocol, &extraJSON, &s.GeyserPort, &s.MemoryMB, &s.CPULimit, &s.MaxBackups,
-			&s.JavaVersion, &s.ExtraArgs, &s.EnvJSON, &s.ContainerID, &s.Status, &s.OwnerID, &s.CreatedAt, &s.UpdatedAt,
+			&autoUpdate, &autoStart, &s.Port, &s.Protocol, &extraJSON, &s.GeyserPort,
+			&s.ProxyID, &s.ProxySecret, &bindLoopback, &s.MemoryMB, &s.MemoryOverheadMB, &s.CPULimit, &s.MaxBackups,
+			&s.JavaVersion, &s.ExtraArgs, &s.RestartPolicy, &s.EnvJSON, &s.ContainerID, &s.Status, &s.OwnerID, &s.CreatedAt, &s.UpdatedAt,
 		); err != nil {
 			return nil, err
 		}
 		s.AutoUpdate = autoUpdate != 0
 		s.AutoStart = autoStart != 0
+		s.BindLoopback = bindLoopback != 0
 		s.ExtraPorts = []models.PortAllocation{}
 		if extraJSON != "" {
 			_ = json.Unmarshal([]byte(extraJSON), &s.ExtraPorts)
 		}
 		out = append(out, s)
+	}
+	return out, rows.Err()
+}
+
+// --- Proxy Routes & Linking ---
+
+func (d *DB) EnsureProxySecret(serverID, candidate string) (string, error) {
+	if candidate == "" {
+		return "", fmt.Errorf("proxy secret candidate cannot be empty")
+	}
+	now := time.Now().UTC()
+	_, err := d.sql.Exec(
+		`UPDATE servers SET proxy_secret = ?, updated_at = ? WHERE id = ? AND proxy_secret = ''`,
+		candidate, now, serverID,
+	)
+	if err != nil {
+		return "", err
+	}
+	var current string
+	if err := d.sql.QueryRow(`SELECT proxy_secret FROM servers WHERE id = ?`, serverID).Scan(&current); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", ErrNotFound
+		}
+		return "", err
+	}
+	return current, nil
+}
+
+func (d *DB) SetServerProxyLink(serverID, proxyID string, bindLoopback bool) error {
+	res, err := d.sql.Exec(
+		`UPDATE servers SET proxy_id = ?, bind_loopback = ?, updated_at = ? WHERE id = ?`,
+		proxyID, boolToInt(bindLoopback), time.Now().UTC(), serverID,
+	)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (d *DB) ClearProxyLinksForProxy(proxyID string) error {
+	_, err := d.sql.Exec(
+		`UPDATE servers SET proxy_id = '', bind_loopback = 0, updated_at = ? WHERE proxy_id = ?`,
+		time.Now().UTC(), proxyID,
+	)
+	return err
+}
+
+func (d *DB) ListServersByProxy(proxyID string) ([]models.Server, error) {
+	rows, err := d.sql.Query(
+		`SELECT `+serverColumns+` FROM servers WHERE proxy_id = ? ORDER BY name ASC`,
+		proxyID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return d.scanServers(rows)
+}
+
+func (d *DB) ListProxyRoutes(proxyID string) ([]models.ProxyRoute, error) {
+	rows, err := d.sql.Query(
+		`SELECT id, proxy_id, name, backend_server_id, target_address, domains_json, is_default, sort_order, created_at, updated_at
+		 FROM proxy_routes WHERE proxy_id = ? ORDER BY sort_order ASC, created_at ASC`,
+		proxyID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanProxyRoutes(rows)
+}
+
+func (d *DB) GetProxyRoute(id string) (*models.ProxyRoute, error) {
+	var r models.ProxyRoute
+	var domainsJSON string
+	var isDefault int
+	err := d.sql.QueryRow(
+		`SELECT id, proxy_id, name, backend_server_id, target_address, domains_json, is_default, sort_order, created_at, updated_at
+		 FROM proxy_routes WHERE id = ?`,
+		id,
+	).Scan(&r.ID, &r.ProxyID, &r.Name, &r.BackendServerID, &r.TargetAddress, &domainsJSON, &isDefault, &r.SortOrder, &r.CreatedAt, &r.UpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	r.IsDefault = isDefault != 0
+	r.Domains = []string{}
+	if domainsJSON != "" {
+		_ = json.Unmarshal([]byte(domainsJSON), &r.Domains)
+	}
+	return &r, nil
+}
+
+func (d *DB) CreateProxyRoute(r *models.ProxyRoute) error {
+	now := time.Now().UTC()
+	r.CreatedAt = now
+	r.UpdatedAt = now
+	if r.Domains == nil {
+		r.Domains = []string{}
+	}
+	domainsJSON, err := json.Marshal(r.Domains)
+	if err != nil {
+		return err
+	}
+	_, err = d.sql.Exec(
+		`INSERT INTO proxy_routes (id, proxy_id, name, backend_server_id, target_address, domains_json, is_default, sort_order, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		r.ID, r.ProxyID, r.Name, r.BackendServerID, r.TargetAddress, string(domainsJSON), boolToInt(r.IsDefault), r.SortOrder, r.CreatedAt, r.UpdatedAt,
+	)
+	return err
+}
+
+func (d *DB) UpdateProxyRoute(r *models.ProxyRoute) error {
+	r.UpdatedAt = time.Now().UTC()
+	if r.Domains == nil {
+		r.Domains = []string{}
+	}
+	domainsJSON, err := json.Marshal(r.Domains)
+	if err != nil {
+		return err
+	}
+	res, err := d.sql.Exec(
+		`UPDATE proxy_routes SET name = ?, backend_server_id = ?, target_address = ?, domains_json = ?, is_default = ?, sort_order = ?, updated_at = ?
+		 WHERE id = ?`,
+		r.Name, r.BackendServerID, r.TargetAddress, string(domainsJSON), boolToInt(r.IsDefault), r.SortOrder, r.UpdatedAt, r.ID,
+	)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (d *DB) DeleteProxyRoute(id string) error {
+	res, err := d.sql.Exec(`DELETE FROM proxy_routes WHERE id = ?`, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (d *DB) DeleteProxyRoutesForBackend(backendServerID string) error {
+	_, err := d.sql.Exec(`DELETE FROM proxy_routes WHERE backend_server_id = ?`, backendServerID)
+	return err
+}
+
+// CreateProxyRouteTx atomically clears previous default routes (if r.IsDefault),
+// claims an eligible Minecraft Java backend server (if r.BackendServerID != ""),
+// and inserts the new proxy route row.
+func (d *DB) CreateProxyRouteTx(r *models.ProxyRoute, bindLoopback bool) error {
+	now := time.Now().UTC()
+	r.CreatedAt = now
+	r.UpdatedAt = now
+	if r.Domains == nil {
+		r.Domains = []string{}
+	}
+	domainsJSON, err := json.Marshal(r.Domains)
+	if err != nil {
+		return err
+	}
+	tx, err := d.sql.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if r.IsDefault {
+		if _, err := tx.Exec(
+			`UPDATE proxy_routes SET is_default = 0, updated_at = ? WHERE proxy_id = ? AND is_default != 0`,
+			now, r.ProxyID,
+		); err != nil {
+			return err
+		}
+	}
+	if r.BackendServerID != "" {
+		res, err := tx.Exec(
+			`UPDATE servers SET proxy_id = ?, bind_loopback = ?, updated_at = ?
+			 WHERE id = ? AND game = 'minecraft-java' AND proxy_id = '' AND geyser_port = 0`,
+			r.ProxyID, boolToInt(bindLoopback), now, r.BackendServerID,
+		)
+		if err != nil {
+			return err
+		}
+		n, _ := res.RowsAffected()
+		if n != 1 {
+			return ErrBackendUnavailable
+		}
+	}
+	if _, err := tx.Exec(
+		`INSERT INTO proxy_routes (id, proxy_id, name, backend_server_id, target_address, domains_json, is_default, sort_order, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		r.ID, r.ProxyID, r.Name, r.BackendServerID, r.TargetAddress, string(domainsJSON), boolToInt(r.IsDefault), r.SortOrder, r.CreatedAt, r.UpdatedAt,
+	); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// UpdateProxyRouteTx atomically clears sibling default flags when r.IsDefault is set
+// and updates the target proxy route row.
+func (d *DB) UpdateProxyRouteTx(r *models.ProxyRoute) error {
+	now := time.Now().UTC()
+	r.UpdatedAt = now
+	if r.Domains == nil {
+		r.Domains = []string{}
+	}
+	domainsJSON, err := json.Marshal(r.Domains)
+	if err != nil {
+		return err
+	}
+	tx, err := d.sql.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if r.IsDefault {
+		if _, err := tx.Exec(
+			`UPDATE proxy_routes SET is_default = 0, updated_at = ? WHERE proxy_id = ? AND id != ? AND is_default != 0`,
+			now, r.ProxyID, r.ID,
+		); err != nil {
+			return err
+		}
+	}
+	res, err := tx.Exec(
+		`UPDATE proxy_routes SET name = ?, backend_server_id = ?, target_address = ?, domains_json = ?, is_default = ?, sort_order = ?, updated_at = ?
+		 WHERE id = ? AND proxy_id = ?`,
+		r.Name, r.BackendServerID, r.TargetAddress, string(domainsJSON), boolToInt(r.IsDefault), r.SortOrder, r.UpdatedAt, r.ID, r.ProxyID,
+	)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return tx.Commit()
+}
+
+// ReorderProxyRoutes sets sort_order to each route's position in routeIDs,
+// which must list every route of the proxy exactly once.
+func (d *DB) ReorderProxyRoutes(proxyID string, routeIDs []string) error {
+	tx, err := d.sql.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var count int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM proxy_routes WHERE proxy_id = ?`, proxyID).Scan(&count); err != nil {
+		return err
+	}
+	seen := make(map[string]bool, len(routeIDs))
+	for _, id := range routeIDs {
+		if seen[id] {
+			return ErrInvalidRouteOrder
+		}
+		seen[id] = true
+	}
+	if count != len(routeIDs) {
+		return ErrInvalidRouteOrder
+	}
+	now := time.Now().UTC()
+	for i, id := range routeIDs {
+		res, err := tx.Exec(`UPDATE proxy_routes SET sort_order = ?, updated_at = ? WHERE id = ? AND proxy_id = ?`, i, now, id, proxyID)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n != 1 {
+			return ErrInvalidRouteOrder
+		}
+	}
+	return tx.Commit()
+}
+
+// DeleteProxyRouteTx atomically deletes a proxy route belonging to proxyID and clears
+// any linked backend server's proxy_id and bind_loopback columns.
+func (d *DB) DeleteProxyRouteTx(routeID, proxyID string) (*models.ProxyRoute, error) {
+	tx, err := d.sql.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var r models.ProxyRoute
+	var domainsJSON string
+	var isDefault int
+	err = tx.QueryRow(
+		`SELECT id, proxy_id, name, backend_server_id, target_address, domains_json, is_default, sort_order, created_at, updated_at
+		 FROM proxy_routes WHERE id = ? AND proxy_id = ?`,
+		routeID, proxyID,
+	).Scan(&r.ID, &r.ProxyID, &r.Name, &r.BackendServerID, &r.TargetAddress, &domainsJSON, &isDefault, &r.SortOrder, &r.CreatedAt, &r.UpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	r.IsDefault = isDefault != 0
+	r.Domains = []string{}
+	if domainsJSON != "" {
+		_ = json.Unmarshal([]byte(domainsJSON), &r.Domains)
+	}
+	res, err := tx.Exec(`DELETE FROM proxy_routes WHERE id = ? AND proxy_id = ?`, routeID, proxyID)
+	if err != nil {
+		return nil, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return nil, ErrNotFound
+	}
+	if r.BackendServerID != "" {
+		if _, err := tx.Exec(
+			`UPDATE servers SET proxy_id = '', bind_loopback = 0, updated_at = ? WHERE id = ? AND proxy_id = ?`,
+			time.Now().UTC(), r.BackendServerID, proxyID,
+		); err != nil {
+			return nil, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return &r, nil
+}
+
+func scanProxyRoutes(rows *sql.Rows) ([]models.ProxyRoute, error) {
+	out := []models.ProxyRoute{}
+	for rows.Next() {
+		var r models.ProxyRoute
+		var domainsJSON string
+		var isDefault int
+		if err := rows.Scan(&r.ID, &r.ProxyID, &r.Name, &r.BackendServerID, &r.TargetAddress, &domainsJSON, &isDefault, &r.SortOrder, &r.CreatedAt, &r.UpdatedAt); err != nil {
+			return nil, err
+		}
+		r.IsDefault = isDefault != 0
+		r.Domains = []string{}
+		if domainsJSON != "" {
+			_ = json.Unmarshal([]byte(domainsJSON), &r.Domains)
+		}
+		out = append(out, r)
 	}
 	return out, rows.Err()
 }

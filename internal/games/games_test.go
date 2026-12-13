@@ -115,8 +115,8 @@ func TestSelectJavaImage(t *testing.T) {
 func TestRegistryHasNativeAndEarlyAccessGames(t *testing.T) {
 	reg := NewRegistry()
 	meta := reg.ListMeta()
-	if len(meta) != 7 {
-		t.Fatalf("expected 7 games, got %d", len(meta))
+	if len(meta) != 8 {
+		t.Fatalf("expected 8 games, got %d", len(meta))
 	}
 	for _, id := range []string{"minecraft-java", "minecraft-bedrock", "terraria", "palworld", "valheim", "satisfactory", "cs2"} {
 		drv, err := reg.Get(id)

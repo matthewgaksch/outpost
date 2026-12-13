@@ -322,7 +322,8 @@ export function SoftwareTab({
 
       {server.geyser_port ? (
         <CrossplayPluginsPanel key={server.id} server={server} canManage={canManage} />
-      ) : (
+      ) : null}
+      {(!server.geyser_port || server.game === 'velocity') && (
       <form onSubmit={handleSwitch} className="bg-[#18181b] border border-white/[0.08] rounded-2xl p-4 sm:p-6 space-y-4">
         <h3 className="text-sm font-semibold text-white">Change Software or Version</h3>
 
@@ -404,8 +405,19 @@ export function SoftwareTab({
       </form>
       )}
     </div>
-    {server.game === 'minecraft-java' && !server.geyser_port && (
-      <CrossplayEnablePanel key={`enable-${server.id}`} server={server} canManage={canManage} onUpdated={onUpdated} />
+    {(server.game === 'minecraft-java' || server.game === 'velocity') && !server.geyser_port && (
+      server.proxy_id ? (
+        <section className="bg-[#18181b] border border-white/[0.08] rounded-2xl p-4 sm:p-6 space-y-2">
+          <h3 className="text-sm font-semibold text-white">Bedrock cross-play (Geyser)</h3>
+          <p className="text-xs text-neutral-400">
+            This server is linked behind Velocity proxy{' '}
+            <span className="text-neutral-200 font-medium">{server.proxy_name || server.proxy_id.slice(0, 8)}</span>.
+            Enable Geyser-Velocity on that proxy&apos;s <span className="text-neutral-200 font-medium">Network</span> tab instead of installing standalone Geyser here.
+          </p>
+        </section>
+      ) : (
+        <CrossplayEnablePanel key={`enable-${server.id}`} server={server} canManage={canManage} onUpdated={onUpdated} />
+      )
     )}
     </div>
   );
@@ -458,9 +470,9 @@ function CrossplayEnablePanel({
     <section className="bg-[#18181b] border border-white/[0.08] rounded-2xl p-4 sm:p-6 space-y-4">
       <h3 className="text-sm font-semibold text-white">Bedrock cross-play (Geyser)</h3>
       <p className="text-xs text-neutral-400">
-        Let Minecraft Bedrock players on mobile, console, and Windows join this Java server. Outpost installs Geyser
-        and Floodgate{server.variant === 'fabric' ? ' and Fabric API as mods' : ' as plugins'}, reserves a Bedrock
-        port, and keeps them updated. It takes effect the next time the server restarts.
+        {server.game === 'velocity'
+          ? 'Let Minecraft Bedrock players on mobile, console, and Windows join through this Velocity proxy. Outpost installs Geyser-Velocity and Floodgate-Velocity and reserves a Bedrock port.'
+          : `Let Minecraft Bedrock players on mobile, console, and Windows join this Java server. Outpost installs Geyser and Floodgate${server.variant === 'fabric' ? ' and Fabric API as mods' : ' as plugins'}, reserves a Bedrock port, and keeps them updated. It takes effect the next time the server restarts.`}
       </p>
       {enabledPort > 0 ? (
         <p role="status" className="p-3 rounded-xl bg-[#222226] border border-white/[0.12] text-white text-xs">

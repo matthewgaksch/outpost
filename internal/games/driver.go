@@ -81,9 +81,16 @@ type ContainerSpec struct {
 	Port        int
 	Protocol    string // tcp | udp | both
 	ExtraPorts  []models.PortAllocation
-	MemoryMB    int
-	CPULimit    float64
-	HostDataDir string
+	BindAddress string
+	NetworkName string
+	// ExtraNetworks are joined after the container is created, in addition to
+	// NetworkName (Docker allows only one network at create time).
+	ExtraNetworks    []string
+	MemoryMB         int
+	MemoryOverheadMB int
+	CPULimit         float64
+	RestartPolicy    string
+	HostDataDir      string
 }
 
 type ContainerRunner interface {
@@ -114,6 +121,7 @@ func NewRegistry() *Registry {
 	for _, d := range []Driver{
 		NewMinecraftJavaDriver(),
 		NewMinecraftBedrockDriver(),
+		NewVelocityDriver(),
 		NewTerrariaDriver(),
 		NewPalworldDriver(),
 		NewValheimDriver(),

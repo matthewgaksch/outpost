@@ -2,6 +2,7 @@ package api
 
 import (
 	"net/http"
+	"strings"
 
 	"github.com/matthewgaksch/outpost/internal/auth"
 	"github.com/matthewgaksch/outpost/internal/db"
@@ -25,7 +26,7 @@ func (s *Server) handleCheckCrossplayPlugins(w http.ResponseWriter, r *http.Requ
 	}
 	platform, ok := games.CrossplayPlatform(srv.Variant)
 	if !ok {
-		writeError(w, http.StatusBadRequest, "Bedrock cross-play requires Paper, Purpur, or Fabric")
+		writeError(w, http.StatusBadRequest, "Bedrock cross-play requires Paper, Purpur, Fabric, or Velocity")
 		return
 	}
 	releases, err := games.ResolveCrossplayPlugins(r.Context(), platform, srv.Version)
@@ -56,8 +57,10 @@ func (s *Server) handlePreviewCrossplayEnable(w http.ResponseWriter, r *http.Req
 	switch {
 	case srv.GeyserPort != 0:
 		preview.Reason = "Bedrock cross-play is already enabled for this server."
-	case srv.Game != "minecraft-java":
-		preview.Reason = "Bedrock cross-play is only available for Minecraft Java servers."
+	case srv.ProxyID != "":
+		preview.Reason = "This server is linked to a Velocity proxy. Enable Bedrock cross-play on the Velocity proxy instead."
+	case srv.Game != "minecraft-java" && srv.Game != "velocity":
+		preview.Reason = "Bedrock cross-play is only available for Minecraft Java and Velocity servers."
 	default:
 		platform, supported := games.CrossplayPlatform(srv.Variant)
 		switch {
@@ -95,8 +98,12 @@ func (s *Server) handleEnableCrossplay(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "Bedrock cross-play is already enabled for this server")
 		return
 	}
-	if srv.Game != "minecraft-java" {
-		writeError(w, http.StatusBadRequest, "Bedrock cross-play is only available for Minecraft Java servers")
+	if srv.ProxyID != "" {
+		writeError(w, http.StatusConflict, "this server is linked to a Velocity proxy; enable Bedrock cross-play on the Velocity proxy instead")
+		return
+	}
+	if srv.Game != "minecraft-java" && srv.Game != "velocity" {
+		writeError(w, http.StatusBadRequest, "Bedrock cross-play is only available for Minecraft Java and Velocity servers")
 		return
 	}
 	platform, supported := games.CrossplayPlatform(srv.Variant)
@@ -118,7 +125,7 @@ func (s *Server) handleEnableCrossplay(w http.ResponseWriter, r *http.Request) {
 	}
 	s.portsMu.Lock()
 	current, err := s.db.GetServer(srv.ID)
-	if err != nil || current.GeyserPort != 0 || current.Game != srv.Game || current.Variant != srv.Variant || current.Version != srv.Version {
+	if err != nil || current.GeyserPort != 0 || current.ProxyID != "" || current.Game != srv.Game || current.Variant != srv.Variant || current.Version != srv.Version {
 		s.portsMu.Unlock()
 		writeError(w, http.StatusConflict, "server changed during compatibility checks, review and retry")
 		return
@@ -139,6 +146,17 @@ func (s *Server) handleEnableCrossplay(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	if srv.Game == "velocity" {
+		// Geyser runs on the proxy; Paper/Purpur backends need Floodgate too.
+		s.markRestart("Bedrock cross-play enabled", srv.ID)
+		if linked, lerr := s.db.ListServersByProxy(srv.ID); lerr == nil {
+			for _, b := range linked {
+				if v := strings.ToLower(b.Variant); v == "paper" || v == "purpur" {
+					s.markRestart("Bedrock cross-play enabled on Velocity proxy "+srv.Name, b.ID)
+				}
+			}
+		}
 	}
 	s.recordAudit(u, srv.ID, "server.crossplay_enable", srv.Name)
 	writeJSON(w, http.StatusOK, s.toServerView(u, *srv))

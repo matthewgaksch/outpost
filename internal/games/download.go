@@ -36,8 +36,10 @@ func ValidateGameVersion(v string) error {
 
 func allowedDownloadHosts(game, variant string) []string {
 	switch game {
-	case "crossplay":
+	case "crossplay", "fabricproxy":
 		return []string{"cdn.modrinth.com", "download.geysermc.org"}
+	case "velocity":
+		return []string{"fill.papermc.io", "fill-data.papermc.io", "api.papermc.io"}
 	case "terraria":
 		switch variant {
 		case "tmodloader", "tshock":
@@ -282,6 +284,55 @@ func verifyNoSymlinkPathInRoot(root *os.Root, cleanRel string, allowMissing bool
 	return nil
 }
 
+func ensureDirInRoot(rootDir, relDir string) error {
+	cleanRel, err := cleanRelPathInRoot(relDir)
+	if err != nil {
+		return err
+	}
+	root, err := os.OpenRoot(rootDir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	if err := verifyNoSymlinkPathInRoot(root, cleanRel, true); err != nil {
+		return err
+	}
+	if err := root.MkdirAll(cleanRel, 0o755); err != nil {
+		return err
+	}
+	fi, err := root.Lstat(cleanRel)
+	if err != nil {
+		return err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+		return fmt.Errorf("%s is not a real directory", cleanRel)
+	}
+	return nil
+}
+
+func statRegularInRoot(rootDir, relPath string) (os.FileInfo, error) {
+	cleanRel, err := cleanRelPathInRoot(relPath)
+	if err != nil {
+		return nil, err
+	}
+	root, err := os.OpenRoot(rootDir)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	if err := verifyNoSymlinkPathInRoot(root, cleanRel, true); err != nil {
+		return nil, err
+	}
+	fi, err := root.Lstat(cleanRel)
+	if err != nil {
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s is not a regular file", cleanRel)
+	}
+	return fi, nil
+}
+
 func readFileInRoot(rootDir, relPath string, maxBytes int64) ([]byte, error) {
 	cleanRel, err := cleanRelPathInRoot(relPath)
 	if err != nil {
@@ -404,4 +455,36 @@ func writeFileInRoot(rootDir, relPath string, data []byte, mode os.FileMode) err
 		return syncDir(rootDir)
 	}
 	return syncDir(filepath.Join(rootDir, filepath.FromSlash(parent)))
+}
+
+func removeFileInRoot(rootDir, relPath string) error {
+	cleanRel, err := cleanRelPathInRoot(relPath)
+	if err != nil {
+		return err
+	}
+	root, err := os.OpenRoot(rootDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	defer root.Close()
+	if err := verifyNoSymlinkPathInRoot(root, cleanRel, true); err != nil {
+		return err
+	}
+	fi, err := root.Lstat(cleanRel)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("refusing to remove symlink %s", cleanRel)
+	}
+	if fi.IsDir() {
+		return fmt.Errorf("%s is a directory", cleanRel)
+	}
+	return root.Remove(cleanRel)
 }
