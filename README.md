@@ -59,16 +59,28 @@ version. Local candidates are built separately and are not published by CI.
 
 ### Installer ports and Homebrew
 
-Homebrew installs `outpost-setup`. The panel installer creates
-`/usr/local/bin/outpost-ctl` during setup. If the port check stops setup,
-reinstalling the formula leaves the same listeners in place. Check whether
-you already have a panel running before creating a separate installation.
+The RC2 Homebrew cask starts the Docker panel and links `outpost-ctl`.
+Use a local Docker engine with Compose v2 on Linux or macOS, including
+OrbStack. Run Homebrew as your normal user. After the cask is published:
 
-The RC2 installer supports `--check-ports` for a read-only check. A fresh
-interactive installation asks before changing ports. For unattended installs,
-choose two available TCP ports explicitly. For example, run
-`outpost-setup --port 8081 --sftp-port 2023` and open `http://127.0.0.1:8081`.
-Existing Docker installations retain their saved endpoints on upgrade.
+```sh
+brew install matthewgaksch/tap/outpost
+outpost-ctl status
+brew upgrade outpost
+```
+
+For a busy port, set `HOMEBREW_OUTPOST_PORT` and
+`HOMEBREW_OUTPOST_SFTP_PORT` before the first install. The cask stores
+settings and data under `~/.local/share/gaksch-outpost`. Use the original
+Docker engine to upgrade or reinstall. `brew uninstall outpost` removes
+the panel and controller while keeping games running and retaining data.
+To stop managed games or erase local data, run `outpost-ctl uninstall`
+before removing the cask. Back up important data separately first.
+
+The old formula installs only a launcher. Remove it with
+`brew uninstall --formula outpost`. Existing shell installations, including
+`/opt/outpost`, stay separate. Manage them through the original controller.
+The shell installer supports `--check-ports` and interactive port suggestions.
 
 ### Bedrock networking in RC2
 
@@ -106,7 +118,7 @@ Open `http://localhost:8080`, create your admin account, and deploy your first s
 
 ## Uninstall
 
-On macOS or Linux run `outpost-ctl uninstall`. The controller asks before
+For a shell installation on macOS or Linux run `outpost-ctl uninstall`. The controller asks before
 stopping anything. **Keep data** is the default. Both choices remove the
 panel, its managed game containers, the controller and the installation
 configuration. Cancel to leave the installation running.
@@ -117,7 +129,7 @@ configuration. Cancel to leave the installation running.
   directory, including local backups and update snapshots. It removes unused
   image tags identified from the panel, its rollback record and its managed
   game containers. Shared, replaced or unrecognized images stay in place.
-  Remote backups and the Homebrew launcher are separate.
+  Remote backups remain untouched.
 
 On OrbStack, the Docker engine may store data inside its VM even when the
 Mac folder looks empty. Start the original engine before uninstalling.

@@ -6,6 +6,7 @@ PURGE=0
 KEEP=0
 REMOVE_IMAGE=0
 ASSUME_YES=0
+CASK=0
 
 usage() {
   cat <<EOF
@@ -43,7 +44,7 @@ done
 [ "$KEEP$PURGE" != 11 ] || fail "Choose either keep data or erase data."
 
 run_root() {
-  if [ "$(id -u)" -eq 0 ]; then
+  if [ "$CASK" = 1 ] || [ "$(id -u)" -eq 0 ]; then
     "$@"
   elif command -v sudo >/dev/null 2>&1; then
     sudo "$@"
@@ -67,7 +68,7 @@ done
 if [ -f "$COMPOSE" ] && grep -Fqx '    container_name: gaksch-outpost' "$COMPOSE" &&
     grep -Fqx "OUTPOST_HOST_DATA_DIR=$DATA" "$INSTALL_DIR/.env"; then
   MODE=docker
-elif [ -f "$UNIT" ] && grep -Fqx "Environment=OUTPOST_DATA_DIR=$DATA" "$UNIT" &&
+elif [ "$CASK" = 0 ] && [ -f "$UNIT" ] && grep -Fqx "Environment=OUTPOST_DATA_DIR=$DATA" "$UNIT" &&
     grep -Fqx 'ExecStart=/usr/local/bin/outpost' "$UNIT"; then
   MODE=binary
 elif [ ! -e "$COMPOSE" ] && [ ! -e "$INSTALL_DIR/.env" ] &&
@@ -177,14 +178,16 @@ data_helper() {
       cd /data
       test -s outpost.db && test ! -L outpost.db && test -f outpost.db || exit 1
       test -f jwt.secret && test ! -L jwt.secret || exit 1
-      if [ "$1" = erase ]; then
+      if [ "$1" = probe ]; then
+        test -f "$3" && test ! -L "$3" && sha256sum "$3"
+      elif [ "$1" = erase ]; then
         test "$(sha256sum jwt.secret)" = "$2" || exit 1
         find . -xdev -mindepth 1 -delete
         test -z "$(ls -A)"
       else
         sha256sum jwt.secret
       fi
-    ' sh "$2" "${identity:-}"
+    ' sh "$2" "${identity:-}" "${probe_name:-}"
 }
 
 if [ "$PURGE" = 1 ]; then
@@ -210,7 +213,20 @@ EOF
   if [ -n "$helper" ]; then
     [ "$($DOCKER image inspect --format '{{.Id}}' -- "$helper")" = "$helper" ] || fail "Original panel image unavailable."
     identity=$(data_helper ',readonly' check) || fail "Cannot verify Docker data at $DATA. No changes made."
-    if run_root test -s "$DATA/outpost.db"; then
+    if [ "$CASK" = 1 ]; then
+      # Linux Docker can write a root-only key. Verify the exact same
+      # directory from both sides without reading that key on the host.
+      probe=$(mktemp "$DATA/.outpost-mount.XXXXXXXX")
+      probe_name=${probe##*/}
+      if ! openssl rand -hex 32 >"$probe" ||
+          ! host_hash=$(openssl dgst -sha256 "$probe") ||
+          ! mounted_hash=$(data_helper ',readonly' probe) ||
+          [ "${host_hash##* }" != "${mounted_hash%% *}" ]; then
+        rm -f "$probe"
+        fail "Host and Docker data differ. No data removed."
+      fi
+      rm -f "$probe"
+    elif run_root test -s "$DATA/outpost.db"; then
       host_hash=$(run_root openssl dgst -sha256 "$DATA/jwt.secret" | awk '{print $NF}')
       [ -n "$host_hash" ] && [ "$host_hash" = "${identity%% *}" ] || fail "Host and Docker data differ. No changes made."
     fi
@@ -269,12 +285,16 @@ if [ "$REMOVE_IMAGE" = 1 ]; then
     fi
   done <"$work/images"
 fi
-if [ -f /usr/local/bin/outpost-ctl ] && grep -Fqx "INSTALL_DIR=\"$INSTALL_DIR\"" /usr/local/bin/outpost-ctl; then
+if [ "$CASK" = 0 ] && [ -f /usr/local/bin/outpost-ctl ] && grep -Fqx "INSTALL_DIR=\"$INSTALL_DIR\"" /usr/local/bin/outpost-ctl; then
   run_root rm -f /usr/local/bin/outpost-ctl
+fi
+if [ "$CASK" = 1 ] && [ "$PURGE" = 0 ]; then
+  log "Kept Homebrew configuration for reinstallation."
+  exit 0
 fi
 if [ "$MODE" = docker ]; then
   run_root rm -f "$COMPOSE" "$INSTALL_DIR/.env" "$INSTALL_DIR/.previous-image"
 fi
 if [ "$MODE" != retained ]; then run_root rm -f "$INSTALL_DIR/uninstall.sh"; fi
 run_root rmdir "$INSTALL_DIR" 2>/dev/null || true
-log "Uninstall complete. Homebrew's setup command is separate."
+log "Uninstall complete. Homebrew manages its package separately."
