@@ -46,6 +46,10 @@ The website serves its own copies of `scripts/install.sh` and `scripts/uninstall
 The maintainer refreshes them when a release changes either script, so contributors
 only need to change the files in this repository.
 
+Pushing a `v*` tag publishes `ghcr.io/matthewgaksch/outpost:v<version>` and moves
+`latest`. Running the "Publish container image" workflow from `main` refreshes
+`latest` without a release.
+
 Build from a clean checkout and run `python3 scripts/third-party.py` after
 the UI build to review the dependency notices. The release workflow includes
 these with the download checksums. Preserve the notices when redistributing.
