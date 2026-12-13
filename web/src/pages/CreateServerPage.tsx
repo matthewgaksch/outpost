@@ -556,7 +556,7 @@ export function CreateServerPage({
           </div>
           <div className="text-[11px] text-neutral-400 mt-1 line-clamp-2">{g.description}</div>
           <div className="text-[10px] text-neutral-500 mt-2 uppercase tracking-wider">
-            {g.default_port}/{g.protocol}
+            {g.default_port}/{g.protocol === 'both' ? 'TCP + UDP' : g.protocol}
           </div>
         </div>
       </div>
@@ -1049,7 +1049,7 @@ export function CreateServerPage({
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                   <div>
                     <label className="block text-xs font-medium text-neutral-300 mb-1.5">
-                      Primary Port ({gameMeta.protocol.toUpperCase()})
+                      Primary Port ({(gameMeta.protocol === 'both' ? 'TCP + UDP' : gameMeta.protocol.toUpperCase())})
                     </label>
                     <input
                       type="number"
@@ -1058,6 +1058,12 @@ export function CreateServerPage({
                       placeholder={`Auto (${gameMeta.default_port})`}
                       className="w-full bg-[#222226] border border-white/[0.1] rounded-xl px-3.5 py-2.5 text-sm text-white placeholder:text-neutral-500 focus:outline-none focus:border-blue-500"
                     />
+                    {gameMeta.id === 'minecraft-bedrock' && (
+                      <p className="mt-2 text-xs text-neutral-400">
+                        NetherNet uses TCP to connect and UDP for gameplay. Forward both on the same port.
+                        Behind a relay, set its public IP in the game configuration.
+                      </p>
+                    )}
                   </div>
                   <div>
                     <label className="flex items-center gap-1.5 text-xs font-medium text-neutral-300 mb-1.5">
@@ -1708,7 +1714,7 @@ export function CreateServerPage({
                   <div className="bg-[#222226] border border-white/[0.06] rounded-xl p-3">
                     <div className="text-neutral-400 text-[11px]">Port</div>
                     <div className="font-mono text-white mt-0.5">
-                      {port ? `${port}/${gameMeta.protocol.toUpperCase()}` : `Auto (${gameMeta.default_port})`}
+                      {port ? `${port}/${(gameMeta.protocol === 'both' ? 'TCP + UDP' : gameMeta.protocol.toUpperCase())}` : `Auto (${gameMeta.default_port})`}
                     </div>
                     {crossplay && <div className="text-neutral-300 mt-1">Bedrock · Auto (TCP + UDP)</div>}
                   </div>
@@ -1841,7 +1847,7 @@ export function CreateServerPage({
             <div className="flex items-center justify-between text-neutral-400">
               <span>Port</span>
               <span className="font-mono text-neutral-200">
-                {port ? `${port}/${gameMeta.protocol.toUpperCase()}` : `Auto (${gameMeta.default_port})`}
+                {port ? `${port}/${(gameMeta.protocol === 'both' ? 'TCP + UDP' : gameMeta.protocol.toUpperCase())}` : `Auto (${gameMeta.default_port})`}
               </span>
             </div>
             {isMCJava && (

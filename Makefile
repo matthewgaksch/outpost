@@ -1,6 +1,6 @@
 .PHONY: ui build test dev-backend dev-ui clean
 
-VERSION ?= 1.0.0-rc.1
+VERSION ?= 1.0.0-rc.2
 COMMIT ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo "")
 
 ui:

@@ -187,6 +187,7 @@ export const api = {
     body: Partial<{
       name: string;
       port: number;
+      enable_nethernet: boolean;
       extra_ports: PortAllocation[];
       memory_mb: number;
       cpu_limit: number;

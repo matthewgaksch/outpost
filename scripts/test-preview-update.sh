@@ -42,7 +42,7 @@ if [ "$1" = upgrade ];then
  query 'create table rc_fixture(value); insert into rc_fixture values(42);'
  echo keep >home/data/keep
  sh install.sh >>log
- "$ctl" version | grep '1.0.0-rc.1'
+ "$ctl" version | grep '1.0.0-rc.2'
  query 'update rc_fixture set value=43;'
  "$ctl" rollback --restore-db >>log
  "$ctl" version | grep preview
@@ -53,7 +53,7 @@ if [ "$1" = upgrade ];then
 #!/bin/sh
 case "$*" in
   */api/system/health*)
-   if /usr/bin/curl -fsS http://127.0.0.1:19868/api/system/health 2>/dev/null | grep -q '1.0.0-rc.1';then
+   if /usr/bin/curl -fsS http://127.0.0.1:19868/api/system/health 2>/dev/null | grep -q '1.0.0-rc.2';then
      docker compose stop outpost >/dev/null
      sqlite3 "$OUTPOST_INSTALL_DIR/data/outpost.db" 'update rc_fixture set value=99;'
      touch "$OUTPOST_INSTALL_DIR/forced"
@@ -82,10 +82,10 @@ FAILCP
  "$ctl" version | grep preview
  echo "PASS failed snapshot resumes previous panel"
  "$ctl" update >>log
- "$ctl" version | grep '1.0.0-rc.1'
+ "$ctl" version | grep '1.0.0-rc.2'
 else
  sh install.sh --port 19868 --sftp-port 19869 >log
- "$ctl" version | grep '1.0.0-rc.1'
+ "$ctl" version | grep '1.0.0-rc.2'
  echo keep >home/data/keep
 fi
 sh install.sh >>log
@@ -100,7 +100,7 @@ cp original.env home/.env
 printf x >>public/downloads/preview.txt
 if "$ctl" update >bad 2>&1;then exit 1;fi
 grep 'Invalid release signature' bad
-"$ctl" version | grep '1.0.0-rc.1'
+"$ctl" version | grep '1.0.0-rc.2'
 "$ctl" uninstall
 test -f "$db"
 test "$(cat home/data/keep)" = keep

@@ -7,7 +7,7 @@ COPY web/ ./
 RUN pnpm run build
 
 FROM golang:1.27.4-alpine AS go-builder
-ARG VERSION=1.0.0-rc.1
+ARG VERSION=1.0.0-rc.2
 ARG COMMIT=
 ARG BUILD_AT=
 WORKDIR /src

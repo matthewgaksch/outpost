@@ -2,7 +2,7 @@ name: CI & private packaging
 
 on:
   push:
-    branches: [main, "chore/**"]
+    branches: [main, "chore/**", "release/**"]
   pull_request:
     branches: [main]
 
@@ -51,6 +51,9 @@ jobs:
 
       - name: Browser regression tests
         run: node scripts/test-browser.mjs
+
+      - name: Test installer port selection
+        run: python3 scripts/test-installer-ports.py
 
       - name: Check Shell Scripts
         run: |

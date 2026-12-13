@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.0.0-rc.2 (in development)
+
+- New Bedrock servers reserve one port for both TCP and UDP and use NetherNet.
+  Administrators can opt existing UDP-only servers in while stopped. The
+  configuration editor accepts an optional advertised IP for routed hosts.
+- Fresh macOS and Linux installs check both ports together and ask before
+  selecting alternatives. Use `--check-ports` for a read-only check.
+- Release branches run the private CI workflow on push.
+
 ## 1.0.0-rc.1
 
 - Signed Docker preview manifest and per-architecture checksums. The installer

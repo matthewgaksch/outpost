@@ -57,6 +57,30 @@ The website distributes Docker previews for Linux and macOS on AMD64 and ARM64.
 Install Docker with Compose v2, curl and OpenSSL. The public URL serves the deployed
 version. Local candidates are built separately and are not published by CI.
 
+### Installer ports and Homebrew
+
+Homebrew installs `outpost-setup`. The panel installer creates
+`/usr/local/bin/outpost-ctl` during setup. If the port check stops setup,
+reinstalling the formula leaves the same listeners in place. Check whether
+you already have a panel running before creating a separate installation.
+
+The RC2 installer supports `--check-ports` for a read-only check. A fresh
+interactive installation asks before changing ports. For unattended installs,
+choose two available TCP ports explicitly. For example, run
+`outpost-setup --port 8081 --sftp-port 2023` and open `http://127.0.0.1:8081`.
+Existing Docker installations retain their saved endpoints on upgrade.
+
+### Bedrock networking in RC2
+
+New Bedrock servers use NetherNet. Forward TCP and UDP on the selected port
+to the Docker host. When using a relay, set its advertised IP under game
+configuration. External DNS, firewalls and forwarding remain separate.
+For an existing UDP-only server, stop it, check for overlapping TCP listeners
+or extra ports, and select **Enable NetherNet** in server settings. Release
+any local TCP bridge on this port before starting the migrated server. Keep
+external forwarding in place. Review custom port translations and ranges
+manually after port changes. Test a join from a second network.
+
 ### Updating & Rollback
 
 For the signed preview, run the reviewed installer once to replace a legacy

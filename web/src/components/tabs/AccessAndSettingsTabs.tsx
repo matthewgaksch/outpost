@@ -374,6 +374,7 @@ export function ServerSettingsTab({
   notify: (msg: string, isError?: boolean) => void;
 }) {
   const [name, setName] = useState(server.name);
+  const [enableNetherNet, setEnableNetherNet] = useState(false);
   const [port, setPort] = useState(server.port);
   const [portInput, setPortInput] = useState(String(server.port));
   const [extraPorts, setExtraPorts] = useState<PortAllocation[]>(server.extra_ports || []);
@@ -407,6 +408,7 @@ export function ServerSettingsTab({
 
   useEffect(() => {
     setName(server.name);
+    setEnableNetherNet(false);
     setPort(server.port);
     setPortInput(String(server.port));
     setExtraPorts(server.extra_ports || []);
@@ -423,6 +425,7 @@ export function ServerSettingsTab({
     server.id,
     server.name,
     server.port,
+    server.protocol,
     server.memory_mb,
     server.cpu_limit,
     server.max_backups,
@@ -478,6 +481,9 @@ export function ServerSettingsTab({
         auto_start: autoStart,
       };
       if (isAdmin) {
+        if (enableNetherNet && server.game === 'minecraft-bedrock' && server.protocol === 'udp' && server.status === 'offline') {
+          payload.enable_nethernet = true;
+        }
         payload.port = port;
         payload.extra_ports = cleanedExtra;
         payload.memory_mb = memory;
@@ -578,7 +584,7 @@ export function ServerSettingsTab({
             />
           </div>
           <div>
-            <label className="block text-xs font-medium text-neutral-300 mb-1.5">Port ({server.protocol.toUpperCase()})</label>
+            <label className="block text-xs font-medium text-neutral-300 mb-1.5">Port ({server.protocol === 'both' ? 'TCP + UDP' : server.protocol.toUpperCase()})</label>
             <input
               type="number"
               min={1}
@@ -611,6 +617,17 @@ export function ServerSettingsTab({
               }}
               className="w-full bg-[#222226] border border-white/[0.1] rounded-xl px-3.5 py-2.5 text-sm text-white disabled:opacity-50 focus:outline-none focus:border-blue-500"
             />
+            {server.game === 'minecraft-bedrock' && server.protocol === 'udp' && isAdmin && (
+              <div className="mt-2 space-y-1 text-xs text-neutral-400">
+                {server.status === 'offline' ? (
+                  <label className="flex items-center gap-2 text-neutral-200">
+                    <input type="checkbox" checked={enableNetherNet} onChange={(e) => setEnableNetherNet(e.target.checked)} />
+                    Enable NetherNet (TCP + UDP) on next start
+                  </label>
+                ) : <p>Stop the server to enable NetherNet.</p>}
+                <p>Release any existing TCP relay on this host port before switching. Keep external forwarding for both protocols.</p>
+              </div>
+            )}
           </div>
           <div>
             <div className="flex items-center justify-between gap-1 mb-1.5">

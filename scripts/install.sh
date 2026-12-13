@@ -18,6 +18,8 @@ PUBLIC_HOST="${OUTPOST_PUBLIC_HOST:-}"
 IMAGE_SET="${OUTPOST_IMAGE:+1}"
 IMAGE="${OUTPOST_IMAGE:-ghcr.io/matthewgaksch/outpost:latest}"
 TRUSTED_PROXIES="${OUTPOST_TRUSTED_PROXIES:-}"
+INTERACTIVE=1
+CHECK_PORTS=0
 MODE="docker"
 REPO="matthewgaksch/outpost"
 
@@ -33,7 +35,8 @@ Options:
   --image <image>           Override the default Docker image
   --trusted-proxies <cidrs> Comma-separated reverse proxy IPs or CIDRs
   --binary                  Install native static binary + systemd service (Linux)
-  --non-interactive         Skip prompts
+  --check-ports             Report conflicts without installing or changing anything
+  --non-interactive         Fail on port conflicts without prompting
   -h, --help                Show help
 EOF
 }
@@ -47,7 +50,8 @@ while [ "$#" -gt 0 ]; do
     --image) IMAGE="$2"; IMAGE_SET=1; shift 2 ;;
     --trusted-proxies) TRUSTED_PROXIES="$2"; shift 2 ;;
     --binary) MODE="binary"; shift 1 ;;
-    --non-interactive) shift 1 ;;
+    --non-interactive) INTERACTIVE=0; shift ;;
+    --check-ports) CHECK_PORTS=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown option: $1" >&2; usage; exit 1 ;;
   esac
@@ -91,7 +95,7 @@ check_port_free() {
       return 1
     fi
   elif need_cmd lsof; then
-    if lsof -iTCP:"${p}" -sTCP:LISTEN >/dev/null 2>&1; then
+    if lsof -nP -iTCP:"${p}" -sTCP:LISTEN >/dev/null 2>&1; then
       return 1
     fi
   fi
@@ -125,6 +129,86 @@ case "$ARCH_RAW" in
 esac
 
 log "Gaksch Outpost Installer (${OS}/${ARCH}, mode=${MODE})"
+
+# Propose both endpoints before writing files. Read consent from the terminal
+# so that curl | sh cannot consume the rest of the installer as a reply.
+suggest_port() {
+  candidate=$1
+  attempts=0
+  while [ "$attempts" -lt 100 ]; do
+    candidate=$((candidate + 1))
+    if [ "$candidate" -gt 65535 ]; then candidate=1024; fi
+    if [ "$candidate" -ne "$2" ] && check_port_free "$candidate"; then
+      printf '%s' "$candidate"
+      return
+    fi
+    attempts=$((attempts + 1))
+  done
+  return 1
+}
+
+choose_ports() {
+  proposed_web=$PORT
+  proposed_sftp=$SFTP_PORT
+  if ! check_port_free "$PORT"; then
+    log "Dashboard TCP port $PORT is busy."
+    proposed_web=$(suggest_port "$PORT" "$SFTP_PORT") || err "Specify an available dashboard port with --port."
+  fi
+  if ! check_port_free "$SFTP_PORT"; then
+    log "SFTP TCP port $SFTP_PORT is busy."
+    proposed_sftp=$(suggest_port "$SFTP_PORT" "$proposed_web") || err "Specify an available SFTP port with --sftp-port."
+  fi
+  if [ "$PORT" = "$proposed_web" ] && [ "$SFTP_PORT" = "$proposed_sftp" ]; then
+    log "Dashboard TCP $PORT and SFTP TCP $SFTP_PORT are available."
+    return
+  fi
+  log "To retry, add --port $proposed_web --sftp-port $proposed_sftp to your setup command."
+  log "Setup installs outpost-ctl after the port check. Reinstalling the Homebrew formula won't free ports."
+  if [ "$CHECK_PORTS" = 0 ] && [ "$INTERACTIVE" = 1 ] && ( : <>/dev/tty ) 2>/dev/null; then
+    printf 'Use dashboard port %s and SFTP port %s for this installation? [y/N] ' "$proposed_web" "$proposed_sftp" >/dev/tty
+    if IFS= read -r reply </dev/tty; then
+      case "$reply" in
+        y|Y|yes|YES|Yes) PORT=$proposed_web; SFTP_PORT=$proposed_sftp; return ;;
+      esac
+    fi
+  fi
+  err "Port conflict. No installation changes made."
+}
+
+# Check ports only on fresh install (skip when upgrading existing install)
+FRESH=1
+if [ -f "$INSTALL_DIR/docker-compose.yml" ] || [ -f "/etc/systemd/system/outpost.service" ]; then
+  FRESH=0
+fi
+
+# A repeat installation must not move an existing dashboard or SFTP endpoint.
+# Read only the expected numeric values, never execute the saved environment.
+if [ "$FRESH" -eq 0 ] && [ "$MODE" = docker ] && [ -f "$INSTALL_DIR/.env" ]; then
+  if [ -z "$PORT_SET" ]; then
+    saved="$(sed -n 's/^OUTPOST_PORT=//p' "$INSTALL_DIR/.env")"
+    PORT="${saved:-$PORT}"
+  fi
+  if [ -z "$SFTP_SET" ]; then
+    saved="$(sed -n 's/^OUTPOST_SFTP_PORT=//p' "$INSTALL_DIR/.env")"
+    SFTP_PORT="${saved:-$SFTP_PORT}"
+  fi
+fi
+for number in "$PORT" "$SFTP_PORT"; do
+  case "$number" in ''|*[!0-9]*) err "Invalid TCP port" ;; esac
+  case "$number" in 0*) err "Use a decimal TCP port without leading zeros" ;; esac
+  [ "$number" -ge 1 ] && [ "$number" -le 65535 ] || err "Invalid TCP port"
+done
+[ "$PORT" -ne "$SFTP_PORT" ] || err "Choose different web and SFTP ports"
+
+if [ "$FRESH" -eq 1 ]; then
+  if ! need_cmd ss && ! need_cmd lsof; then
+    err "Install ss or lsof to check TCP ports before setup."
+  fi
+  choose_ports
+else
+  log "Existing installation detected. Skipping fresh port selection."
+fi
+if [ "$CHECK_PORTS" = 1 ]; then exit 0; fi
 
 # Ensure Docker exists (needed for both modes because game servers run in containers)
 if [ "$DISTRIBUTION" = cloudflare ]; then
@@ -168,35 +252,6 @@ if [ "$MODE" = "docker" ]; then
   fi
 fi
 
-# Check ports only on fresh install (skip when upgrading existing install)
-FRESH=1
-if [ -f "$INSTALL_DIR/docker-compose.yml" ] || [ -f "/etc/systemd/system/outpost.service" ]; then
-  FRESH=0
-fi
-
-# A repeat installation must not move an existing dashboard or SFTP endpoint.
-# Read only the expected numeric values, never execute the saved environment.
-if [ "$FRESH" -eq 0 ] && [ "$MODE" = docker ] && [ -f "$INSTALL_DIR/.env" ]; then
-  if [ -z "$PORT_SET" ]; then
-    saved="$(sed -n 's/^OUTPOST_PORT=//p' "$INSTALL_DIR/.env")"
-    PORT="${saved:-$PORT}"
-  fi
-  if [ -z "$SFTP_SET" ]; then
-    saved="$(sed -n 's/^OUTPOST_SFTP_PORT=//p' "$INSTALL_DIR/.env")"
-    SFTP_PORT="${saved:-$SFTP_PORT}"
-  fi
-fi
-for number in "$PORT" "$SFTP_PORT"; do
-  case "$number" in ''|*[!0-9]*) err "Invalid TCP port" ;; esac
-  [ "$number" -ge 1 ] && [ "$number" -le 65535 ] || err "Invalid TCP port"
-done
-[ "$PORT" -ne "$SFTP_PORT" ] || err "Choose different web and SFTP ports"
-
-if [ "$FRESH" -eq 1 ]; then
-  check_port_free "$PORT" || err "Port $PORT is already in use. Choose another with --port."
-  check_port_free "$SFTP_PORT" || err "Port $SFTP_PORT is already in use. Choose another with --sftp-port."
-fi
-
 case "$INSTALL_DIR" in
   /*) ;;
   *) err "Use an absolute installation directory" ;;
@@ -217,7 +272,9 @@ CHANNEL=""
 if [ "$DISTRIBUTION" = cloudflare ]; then
   CHANNEL=preview
   if [ "$FRESH" = 0 ]; then
-    [ -f "$INSTALL_DIR/docker-compose.yml" ] && grep -q '^OUTPOST_IMAGE=outpost-cloudflare:' "$INSTALL_DIR/.env" || err "Cannot switch installation type."
+    if [ ! -f "$INSTALL_DIR/docker-compose.yml" ] || ! grep -q '^OUTPOST_IMAGE=outpost-cloudflare:' "$INSTALL_DIR/.env"; then
+      err "Cannot switch installation type."
+    fi
     REUSE=1
     saved=$(sed -n 's/^OUTPOST_CHANNEL=//p' "$INSTALL_DIR/.env")
     CHANNEL="${saved:-preview}"
@@ -296,6 +353,8 @@ EOF
   install_root "$COMP_TMP" "$INSTALL_DIR/docker-compose.yml" 0644
   rm -f "$COMP_TMP"
 
+  # Compose gives exported variables precedence over the reviewed .env file.
+  unset OUTPOST_PORT OUTPOST_SFTP_PORT OUTPOST_BIND_PREFIX OUTPOST_HOST_DATA_DIR OUTPOST_IMAGE OUTPOST_CHANNEL
   log "Starting ${IMAGE}..."
   if [ "$LOCAL_IMAGE" -eq 1 ]; then
     (cd "$INSTALL_DIR" && $DOCKER compose up -d --pull never)
@@ -913,14 +972,14 @@ case "$CMD" in
   uninstall)
     exec sh "$INSTALL_DIR/uninstall.sh" --dir "$INSTALL_DIR" "$@"
     ;;
-  *)
+  help|-h|--help)
     echo "Usage: outpost-ctl {status|logs|restart|version|update [--version vX.Y.Z]|rollback|uninstall [flags]}"
     ;;
+  *) err "Unknown command. Run outpost-ctl help." ;;
 esac
 CTL_EOF
-if run_root mkdir -p /usr/local/bin 2>/dev/null; then
-  install_root "$CTL_TMP" /usr/local/bin/outpost-ctl 0755
-fi
+run_root mkdir -p /usr/local/bin
+install_root "$CTL_TMP" /usr/local/bin/outpost-ctl 0755
 rm -f "$CTL_TMP"
 
 if [ "$REUSE" = 1 ]; then

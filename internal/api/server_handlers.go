@@ -11,13 +11,13 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/google/uuid"
 	"github.com/matthewgaksch/outpost/internal/auth"
 	"github.com/matthewgaksch/outpost/internal/db"
 	"github.com/matthewgaksch/outpost/internal/docker"
 	"github.com/matthewgaksch/outpost/internal/files"
 	"github.com/matthewgaksch/outpost/internal/games"
 	"github.com/matthewgaksch/outpost/internal/models"
-	"github.com/google/uuid"
 )
 
 type ServerView struct {
@@ -152,6 +152,12 @@ func (s *Server) handleCreateServer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	meta := drv.Meta()
+	if req.Game == "minecraft-bedrock" {
+		if err := games.ValidateBedrockIP(req.Config); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
 	if req.Variant == "" && len(meta.Variants) > 0 {
 		req.Variant = meta.Variants[0].ID
 	}
@@ -322,16 +328,17 @@ func (s *Server) handleUpdateServer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Name        *string                  `json:"name"`
-		Port        *int                     `json:"port"`
-		ExtraPorts  *[]models.PortAllocation `json:"extra_ports"`
-		MemoryMB    *int                     `json:"memory_mb"`
-		CPULimit    *float64                 `json:"cpu_limit"`
-		MaxBackups  *int                     `json:"max_backups"`
-		JavaVersion *string                  `json:"java_version"`
-		ExtraArgs   *string                  `json:"extra_args"`
-		AutoUpdate  *bool                    `json:"auto_update"`
-		AutoStart   *bool                    `json:"auto_start"`
+		Name            *string                  `json:"name"`
+		Port            *int                     `json:"port"`
+		EnableNetherNet bool                     `json:"enable_nethernet"`
+		ExtraPorts      *[]models.PortAllocation `json:"extra_ports"`
+		MemoryMB        *int                     `json:"memory_mb"`
+		CPULimit        *float64                 `json:"cpu_limit"`
+		MaxBackups      *int                     `json:"max_backups"`
+		JavaVersion     *string                  `json:"java_version"`
+		ExtraArgs       *string                  `json:"extra_args"`
+		AutoUpdate      *bool                    `json:"auto_update"`
+		AutoStart       *bool                    `json:"auto_start"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON")
@@ -339,7 +346,7 @@ func (s *Server) handleUpdateServer(w http.ResponseWriter, r *http.Request) {
 	}
 
 	isAdmin := u.Role == models.RoleAdmin
-	if !isAdmin && (req.Port != nil || req.ExtraPorts != nil || req.MemoryMB != nil || req.CPULimit != nil || req.MaxBackups != nil || req.JavaVersion != nil || req.ExtraArgs != nil) {
+	if !isAdmin && (req.EnableNetherNet || req.Port != nil || req.ExtraPorts != nil || req.MemoryMB != nil || req.CPULimit != nil || req.MaxBackups != nil || req.JavaVersion != nil || req.ExtraArgs != nil) {
 		writeError(w, http.StatusForbidden, "only administrators can modify server resources, ports, retention, or JVM flags")
 		return
 	}
@@ -355,13 +362,26 @@ func (s *Server) handleUpdateServer(w http.ResponseWriter, r *http.Request) {
 		srv.Name = strings.TrimSpace(*req.Name)
 	}
 	portChanged := false
+	if req.EnableNetherNet {
+		if srv.Game != "minecraft-bedrock" || srv.Protocol != "udp" {
+			writeError(w, http.StatusBadRequest, "NetherNet migration requires a UDP-only Bedrock server")
+			return
+		}
+		if srv.Status != "offline" || (s.runtime != nil && s.runtime.GetStatus(srv.ID) != "offline") {
+			writeError(w, http.StatusConflict, "stop the Bedrock server before enabling NetherNet")
+			return
+		}
+		srv.Protocol = "both"
+	}
 	if req.Port != nil && *req.Port != srv.Port {
-		if err := s.validatePort(*req.Port, srv.Protocol, srv.ID); err != nil {
+		srv.Port = *req.Port
+		portChanged = true
+	}
+	if portChanged || req.EnableNetherNet {
+		if err := s.validatePort(srv.Port, srv.Protocol, srv.ID); err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		srv.Port = *req.Port
-		portChanged = true
 	}
 	if req.ExtraPorts != nil {
 		validatedExtra, err := s.validateExtraPorts(*req.ExtraPorts, srv.Port, srv.Protocol, srv.ID)
@@ -370,7 +390,7 @@ func (s *Server) handleUpdateServer(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		srv.ExtraPorts = validatedExtra
-	} else if portChanged && len(srv.ExtraPorts) > 0 {
+	} else if (portChanged || req.EnableNetherNet) && len(srv.ExtraPorts) > 0 {
 		validatedExtra, err := s.validateExtraPorts(srv.ExtraPorts, srv.Port, srv.Protocol, srv.ID)
 		if err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
@@ -953,6 +973,12 @@ func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON")
 		return
+	}
+	if srv.Game == "minecraft-bedrock" {
+		if err := games.ValidateBedrockIP(req.Values); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
 	}
 	if srv.GeyserPort != 0 {
 		if req.Values == nil {

@@ -3,6 +3,7 @@ package games
 import (
 	"context"
 	"fmt"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -31,13 +32,14 @@ func (d *MinecraftBedrockDriver) Meta() GameMetadata {
 		Description:     "Official Mojang Bedrock Dedicated Server for mobile, console, and Windows cross-play.",
 		DefaultPort:     19132,
 		DefaultMemoryMB: 2048,
-		Protocol:        "udp",
+		Protocol:        "both",
 		ConfigFile:      "server.properties",
 		Variants: []VariantInfo{
 			{ID: "bds", Name: "Bedrock Dedicated Server", Description: "Official Mojang BDS runtime", Recommended: true},
 		},
 		ConfigSchema: []ConfigField{
 			{Key: "server-name", Label: "Server Name", Type: "text", Default: "Gaksch Outpost Bedrock"},
+			{Key: "server-public-ip", Label: "Public IP for NetherNet (optional, no port)", Type: "text", Default: ""},
 			{Key: "gamemode", Label: "Default Gamemode", Type: "select", Default: "survival", Options: []SelectOption{
 				{Value: "survival", Label: "Survival"},
 				{Value: "creative", Label: "Creative"},
@@ -147,15 +149,35 @@ func (d *MinecraftBedrockDriver) Prepare(ctx context.Context, srv *models.Server
 	}
 
 	propsPath := filepath.Join(dataDir, "server.properties")
-	if _, err := os.Stat(propsPath); os.IsNotExist(err) {
-		defaults := mergeConfigDefaults(d.Meta().ConfigSchema, map[string]string{
-			"server-port": strconv.Itoa(srv.Port),
-		})
-		_ = WriteKeyValueFile(propsPath, defaults, "Minecraft Bedrock server.properties - managed by Gaksch Outpost")
-	} else {
-		_ = WriteKeyValueFile(propsPath, map[string]string{
-			"server-port": strconv.Itoa(srv.Port),
-		}, "Minecraft Bedrock server.properties - managed by Gaksch Outpost")
+	previous, err := ParseKeyValueFile(propsPath)
+	if err != nil && !os.IsNotExist(err) {
+		return nil, err
+	}
+	port := strconv.Itoa(srv.Port)
+	updates := map[string]string{"server-port": port}
+	if os.IsNotExist(err) {
+		updates = mergeConfigDefaults(d.Meta().ConfigSchema, updates)
+	}
+	// Legacy UDP servers may have a TCP relay on the same host port.
+	// Only publish TCP after an administrator explicitly adopts dual protocol.
+	protocol := srv.Protocol
+	if protocol == "" {
+		protocol = d.Meta().Protocol
+	}
+	env := []string{"EULA=TRUE", "SERVER_PORT=" + port}
+	if protocol == "both" {
+		updates["transport"] = "nethernet"
+		updates["server-portv6"] = port
+		updates["enable-lan-visibility"] = "false"
+		mapping := bedrockMapping(previous, port)
+		if mapping == "" {
+			mapping = port
+		}
+		updates["server-udp-ports"] = mapping
+		env = append(env, "TRANSPORT=nethernet", "SERVER_PORT_V6="+port, "SERVER_UDP_PORTS="+mapping, "ENABLE_LAN_VISIBILITY=false")
+	}
+	if err := d.WriteConfig(dataDir, updates); err != nil {
+		return nil, err
 	}
 
 	ver := strings.TrimSpace(srv.Version)
@@ -176,15 +198,11 @@ func (d *MinecraftBedrockDriver) Prepare(ctx context.Context, srv *models.Server
 	}
 
 	return &ContainerSpec{
-		Image: "itzg/minecraft-bedrock-server:latest",
-		Env: []string{
-			"EULA=TRUE",
-			"VERSION=" + ver,
-			fmt.Sprintf("SERVER_PORT=%d", srv.Port),
-		},
+		Image:       "itzg/minecraft-bedrock-server:latest",
+		Env:         append(env, "VERSION="+ver),
 		WorkingDir:  "/data",
 		Port:        srv.Port,
-		Protocol:    "udp",
+		Protocol:    protocol,
 		MemoryMB:    memMB,
 		CPULimit:    srv.CPULimit,
 		HostDataDir: hostDataDir,
@@ -202,8 +220,49 @@ func (d *MinecraftBedrockDriver) ReadConfig(dataDir string) (map[string]string, 
 	return mergeConfigDefaults(d.Meta().ConfigSchema, existing), nil
 }
 
+func ValidateBedrockIP(values map[string]string) error {
+	if ip := values["server-public-ip"]; ip != "" {
+		addr, err := netip.ParseAddr(ip)
+		if err != nil || addr.Zone() != "" || !addr.IsGlobalUnicast() {
+			return fmt.Errorf("enter an IPv4 or IPv6 address without a port, or leave the public IP blank")
+		}
+	}
+	return nil
+}
+
+// Keep one-to-one mappings aligned with the primary port, including the
+// older IP-prefixed syntax. Leave custom NAT translations and ranges alone.
+func bedrockMapping(old map[string]string, port string) string {
+	mapping := strings.TrimSpace(old["server-udp-ports"])
+	prior := old["server-port"]
+	if prior == "" || prior == port {
+		return mapping
+	}
+	if mapping == prior || mapping == prior+":"+prior {
+		return port
+	}
+	if prefix, ok := strings.CutSuffix(mapping, ":"+prior+":"+prior); ok {
+		if _, err := netip.ParseAddr(strings.Trim(prefix, "[]")); err == nil {
+			return prefix + ":" + port + ":" + port
+		}
+	}
+	return mapping
+}
+
 func (d *MinecraftBedrockDriver) WriteConfig(dataDir string, values map[string]string) error {
 	propsPath := filepath.Join(dataDir, "server.properties")
+	if err := ValidateBedrockIP(values); err != nil {
+		return err
+	}
+	if port := values["server-port"]; port != "" && values["server-udp-ports"] == "" {
+		old, err := ParseKeyValueFile(propsPath)
+		if err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		if mapping := bedrockMapping(old, port); mapping != old["server-udp-ports"] {
+			values["server-udp-ports"] = mapping
+		}
+	}
 	return WriteKeyValueFile(propsPath, values, "Minecraft Bedrock server.properties - managed by Gaksch Outpost")
 }
 
