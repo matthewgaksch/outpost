@@ -165,3 +165,4 @@ jobs:
           test -s dist/outpost-windows-setup.exe
           docker build --pull -t outpost:check .
           docker run --rm --network none outpost:check --version
+          python3 scripts/test-uninstall.py outpost:check

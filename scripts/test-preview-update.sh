@@ -101,9 +101,9 @@ printf x >>public/downloads/preview.txt
 if "$ctl" update >bad 2>&1;then exit 1;fi
 grep 'Invalid release signature' bad
 "$ctl" version | grep '1.0.0-rc.2'
-"$ctl" uninstall
+"$ctl" uninstall --keep-data
 test -f "$db"
 test "$(cat home/data/keep)" = keep
 test ! -f "$ctl"
-docker network rm outpostrcfixture_default >/dev/null
+test -z "$(docker network ls -q --filter name=^outpostrcfixture_default$)"
 echo PASS

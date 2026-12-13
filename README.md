@@ -106,17 +106,28 @@ Open `http://localhost:8080`, create your admin account, and deploy your first s
 
 ## Uninstall
 
-Keep world data & backups in `/opt/outpost/data`:
+On macOS or Linux run `outpost-ctl uninstall`. The controller asks before
+stopping anything. **Keep data** is the default. Both choices remove the
+panel, its managed game containers, the controller and the installation
+configuration. Cancel to leave the installation running.
 
-```bash
-curl -fsSL https://outpost.gaksch.net/uninstall.sh | sh
-```
+- **Keep data** preserves local worlds, backups, accounts, settings, keys and
+  images. Use the original Docker context and installation directory to reuse them.
+- **Remove all** requires typing `DELETE`. It erases the installation's data
+  directory, including local backups and update snapshots. It removes unused
+  image tags identified from the panel, its rollback record and its managed
+  game containers. Shared, replaced or unrecognized images stay in place.
+  Remote backups and the Homebrew launcher are separate.
 
-Remove everything including worlds, backups, and database:
+On OrbStack, the Docker engine may store data inside its VM even when the
+Mac folder looks empty. Start the original engine before uninstalling.
+Export an independent backup before selecting removal. If a different
+container also mounts the data, resolve that conflict and try again.
 
-```bash
-curl -fsSL https://outpost.gaksch.net/uninstall.sh | sh -s -- --purge --remove-image --yes
-```
+For automation, use `outpost-ctl uninstall --keep-data`. Noninteractive
+erasure requires both `--remove-all` and `--yes`. After keeping data, use the
+reviewed standalone uninstaller with the original `--dir` to remove retained
+data later. Older retention records may lack image ownership information.
 
 ## Build From Source
 

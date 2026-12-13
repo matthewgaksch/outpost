@@ -2,6 +2,8 @@
 
 ## 1.0.0-rc.2 (in development)
 
+- The macOS and Linux uninstaller offers keep, remove all and cancel. It
+  verifies Docker-side data on OrbStack and protects shared image tags.
 - New Bedrock servers reserve one port for both TCP and UDP and use NetherNet.
   Administrators can opt existing UDP-only servers in while stopped. The
   configuration editor accepts an optional advertised IP for routed hosts.
