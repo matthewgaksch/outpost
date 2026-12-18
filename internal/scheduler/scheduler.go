@@ -114,8 +114,8 @@ func (s *Service) catchUpOne(sched *models.Schedule) {
 	if missed.IsZero() || !missed.Before(now) || now.Sub(missed) > catchUpGrace {
 		return
 	}
-	id := sched.ID
-	go func() { _, _ = s.RunNow(s.workCtx, id) }()
+	id, revision := sched.ID, sched.UpdatedAt
+	go func() { _, _ = s.run(id, &revision) }()
 }
 
 func (s *Service) Stop() {
@@ -136,20 +136,21 @@ func (s *Service) SyncSchedule(sched *models.Schedule) error {
 	}
 	if !sched.Enabled {
 		s.cancelRunLocked(sched.ID)
-		return nil
+		sched.NextRunAt = nil
+		return s.db.UpdateScheduleTimes(sched, nil, nil)
 	}
 	parsed, err := s.parser.Parse(sched.CronExpr)
 	if err != nil {
 		return err
 	}
-	schedID := sched.ID
+	schedID, revision := sched.ID, sched.UpdatedAt
 	entryID := s.cron.Schedule(parsed, cron.FuncJob(func() {
-		_, _ = s.RunNow(s.workCtx, schedID)
+		_, _ = s.run(schedID, &revision)
 	}))
 	s.entries[sched.ID] = entryID
 	next := parsed.Next(time.Now().UTC())
-	_ = s.db.UpdateScheduleTimes(sched.ID, sched.LastRunAt, &next)
-	return nil
+	sched.NextRunAt = &next
+	return s.db.UpdateScheduleTimes(sched, nil, &next)
 }
 
 // RemoveSchedule unregisters a schedule and cancels its in-flight run, so a
@@ -199,16 +200,23 @@ func (s *Service) claimRun(scheduleID string) (context.Context, func(), error) {
 // deletion are not blocked while a schedule counts down. Each action takes
 // the lock only while it runs.
 func (s *Service) RunNow(ctx context.Context, scheduleID string) (*models.ScheduleRun, error) {
-	_ = ctx
-	sched, err := s.db.GetSchedule(scheduleID)
-	if err != nil {
-		return nil, err
-	}
-	work, release, err := s.claimRun(sched.ID)
+	return s.run(scheduleID, nil)
+}
+
+func (s *Service) run(scheduleID string, revision *time.Time) (*models.ScheduleRun, error) {
+	work, release, err := s.claimRun(scheduleID)
 	if err != nil {
 		return nil, err
 	}
 	defer release()
+	sched, err := s.db.GetSchedule(scheduleID)
+	if err != nil {
+		return nil, err
+	}
+	// Disabled schedules can still be run manually.
+	if revision != nil && (!sched.Enabled || !revision.Equal(sched.UpdatedAt)) {
+		return nil, context.Canceled
+	}
 	return s.runBody(work, sched)
 }
 
@@ -240,7 +248,9 @@ func (s *Service) runBody(ctx context.Context, sched *models.Schedule) (*models.
 		Status:     "running",
 		StartedAt:  now,
 	}
-	_ = s.db.CreateScheduleRun(run)
+	if err := s.db.CreateScheduleRun(run); err != nil {
+		return nil, err
+	}
 
 	var logs []string
 	var runErr error
@@ -268,7 +278,7 @@ func (s *Service) runBody(ctx context.Context, sched *models.Schedule) (*models.
 			runErr = err
 			break
 		}
-		msg, err := s.runAction(s.actionContext(), sched, act)
+		msg, err := s.runAction(ctx, sched, act)
 		if err == nil && msg != "" {
 			logs = append(logs, fmt.Sprintf("[%d] %s", idx+1, msg))
 		}
@@ -291,7 +301,7 @@ func (s *Service) runBody(ctx context.Context, sched *models.Schedule) (*models.
 		n := parsed.Next(time.Now().UTC())
 		nextRun = &n
 	}
-	_ = s.db.UpdateScheduleTimes(sched.ID, &now, nextRun)
+	_ = s.db.UpdateScheduleTimes(sched, &now, nextRun)
 
 	fin := time.Now().UTC()
 	run.Status = status
@@ -300,7 +310,6 @@ func (s *Service) runBody(ctx context.Context, sched *models.Schedule) (*models.
 	return run, runErr
 }
 
-// permitScheduleAction rejects a cron action the server owner can no longer run.
 // actionContext is the context an action runs with. Cancelling a run (by
 // disabling or deleting its schedule) stops it between actions and during
 // delays, but never interrupts an update or backup halfway; only panel
@@ -313,29 +322,46 @@ func (s *Service) actionContext() context.Context {
 }
 
 // runAction performs one action and returns its log message.
-func (s *Service) runAction(ctx context.Context, sched *models.Schedule, act models.ScheduleAction) (string, error) {
+func (s *Service) runAction(runCtx context.Context, sched *models.Schedule, act models.ScheduleAction) (string, error) {
+	// A run can be disabled, removed or edited while queued for the lock.
+	// Revalidate at admission, then protect already-started work from edits.
+	admit := func(srv *models.Server) error {
+		if err := runCtx.Err(); err != nil {
+			return err
+		}
+		current, err := s.db.GetSchedule(sched.ID)
+		if errors.Is(err, db.ErrNotFound) {
+			return context.Canceled
+		}
+		if err != nil {
+			return err
+		}
+		if !current.UpdatedAt.Equal(sched.UpdatedAt) {
+			return context.Canceled
+		}
+		if err := s.permitScheduleAction(srv, act); err != nil {
+			return err
+		}
+		return runCtx.Err()
+	}
+	ctx := s.actionContext()
 	if act.Type == "backup" {
-		// Backups take the server lock themselves and release it before any
-		// remote upload. Check permission first, without the lock.
 		srv, err := s.db.GetServer(sched.ServerID)
 		if err != nil {
 			return "", err
 		}
-		if err := s.permitScheduleAction(srv, act); err != nil {
-			return "", err
-		}
 		if s.backups == nil {
-			return "", nil
+			return "", admit(srv)
 		}
 		bName := fmt.Sprintf("%s (%s)", sched.Name, time.Now().UTC().Format("2006-01-02 15:04"))
-		if _, err := s.backups.Create(ctx, srv, bName, "Scheduled backup"); err != nil {
+		if _, err := s.backups.CreateChecked(ctx, srv, bName, "Scheduled backup", admit); err != nil {
 			return "", err
 		}
 		return fmt.Sprintf("backup %q created", bName), nil
 	}
 	var msg string
 	err := s.withServer(sched.ServerID, func(srv *models.Server) error {
-		if err := s.permitScheduleAction(srv, act); err != nil {
+		if err := admit(srv); err != nil {
 			return err
 		}
 		switch act.Type {

@@ -15,8 +15,12 @@ import (
 	"github.com/matthewgaksch/outpost/internal/models"
 )
 
-func seedPrebuiltJar(t *testing.T, dataDir, buildID string) {
+func seedPrebuiltJar(t *testing.T, panel *Server, serverID, buildID string) {
 	t.Helper()
+	dataDir := panel.cfg.ServerDataDir(serverID)
+	if err := panel.db.UpdateServerBuilds(serverID, buildID, buildID); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.MkdirAll(dataDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -191,7 +195,7 @@ func TestVelocityProxyEndToEndFlow(t *testing.T) {
 
 	// Pre-seed jars + staged crossplay + Floodgate key.pem so Start runs 100% offline with MockEngine
 	velData := panel.cfg.ServerDataDir(velID)
-	seedPrebuiltJar(t, velData, "velocity-4.3.1-45")
+	seedPrebuiltJar(t, panel, velID, "velocity-4.3.1-45")
 	_ = os.MkdirAll(filepath.Join(velData, ".outpost-crossplay"), 0o755)
 	_ = os.WriteFile(filepath.Join(velData, ".outpost-crossplay", "Geyser-Velocity.jar"), []byte("gv"), 0o644)
 	_ = os.WriteFile(filepath.Join(velData, ".outpost-crossplay", "floodgate-velocity.jar"), []byte("fv"), 0o644)
@@ -200,12 +204,12 @@ func TestVelocityProxyEndToEndFlow(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(velData, "plugins", "floodgate", "key.pem"), []byte("KEYDATA"), 0o600)
 
 	smpData := panel.cfg.ServerDataDir(smpID)
-	seedPrebuiltJar(t, smpData, "paper-26.3-1")
+	seedPrebuiltJar(t, panel, smpID, "paper-26.3-1")
 	_ = os.MkdirAll(filepath.Join(smpData, ".outpost-crossplay"), 0o755)
 	_ = os.WriteFile(filepath.Join(smpData, ".outpost-crossplay", "floodgate-spigot.jar"), []byte("fs"), 0o644)
 
 	cobbleData := panel.cfg.ServerDataDir(cobbleID)
-	seedPrebuiltJar(t, cobbleData, "fabric-1.21.1-0.16.0-1.0.2")
+	seedPrebuiltJar(t, panel, cobbleID, "fabric-1.21.1-0.16.0-1.0.2")
 	_ = os.MkdirAll(filepath.Join(cobbleData, "mods"), 0o755)
 	_ = os.WriteFile(filepath.Join(cobbleData, "mods", "FabricProxy-Lite.jar"), []byte("fp"), 0o644)
 

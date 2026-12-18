@@ -405,10 +405,7 @@ func (s *Server) handleCreateServer(w http.ResponseWriter, r *http.Request) {
 	s.recordAudit(u, srv.ID, "server.create", srv.Game+"/"+srv.Variant+" "+srv.Version)
 
 	if req.StartNow && s.runtime != nil {
-		srvCopy := *srv
-		go func() {
-			_ = s.runtime.Start(context.Background(), &srvCopy)
-		}()
+		s.runtime.QueueStart(*srv, false)
 	}
 
 	writeJSON(w, http.StatusCreated, s.toServerView(u, *srv))
@@ -609,7 +606,7 @@ func (s *Server) handleDeleteServer(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if s.backups != nil {
-		s.backups.DeleteAllForServer(r.Context(), srv.ID)
+		s.backups.DeleteAllForServer(context.WithoutCancel(r.Context()), srv.ID)
 	}
 	_ = os.RemoveAll(s.cfg.ServerDataDir(srv.ID))
 	_ = os.RemoveAll(s.cfg.BackupsDir(srv.ID))
@@ -678,7 +675,7 @@ func (s *Server) handleServerPower(w http.ResponseWriter, r *http.Request) {
 	srvCopy := *srv
 	switch req.Action {
 	case "start":
-		go func() { _ = s.runtime.Start(context.Background(), &srvCopy) }()
+		s.runtime.QueueStart(srvCopy, false)
 	case "stop", "restart":
 		if req.DelaySeconds > 0 {
 			pending, err := s.runtime.SchedulePower(&srvCopy, docker.SchedulePowerOptions{
@@ -703,7 +700,7 @@ func (s *Server) handleServerPower(w http.ResponseWriter, r *http.Request) {
 		if req.Action == "stop" {
 			go func() { _ = s.runtime.Stop(context.Background(), &srvCopy) }()
 		} else {
-			go func() { _ = s.runtime.Restart(context.Background(), &srvCopy) }()
+			s.runtime.QueueStart(srvCopy, true)
 		}
 	case "cancel":
 		cancelled := s.runtime.CancelPendingPower(srv.ID)
@@ -968,7 +965,13 @@ func (s *Server) handleReinstallServer(w http.ResponseWriter, r *http.Request) {
 		srv.InstalledBuild = ""
 		srv.LatestBuild = ""
 		srv.ContainerID = ""
-		return s.db.UpdateServer(srv)
+		if err := s.db.UpdateServer(srv); err != nil {
+			return err
+		}
+		if req.StartNow && s.runtime != nil {
+			s.runtime.QueueStartLocked(*srv)
+		}
+		return nil
 	}
 	var reinstallErr error
 	if s.runtime != nil {
@@ -983,10 +986,6 @@ func (s *Server) handleReinstallServer(w http.ResponseWriter, r *http.Request) {
 	s.invalidateDiskCache(srv.ID)
 	s.recordAudit(u, srv.ID, "server.reinstall", fmt.Sprintf("wipe=%t", req.WipeFiles))
 
-	if req.StartNow && !req.WipeFiles && s.runtime != nil {
-		srvCopy := *srv
-		go func() { _ = s.runtime.Start(context.Background(), &srvCopy) }()
-	}
 	writeJSON(w, http.StatusOK, s.toServerView(u, *srv))
 }
 

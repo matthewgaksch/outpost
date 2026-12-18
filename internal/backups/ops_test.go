@@ -98,13 +98,6 @@ func (s *scriptedRuntime) lineMatches(match func(string) bool) bool {
 	return false
 }
 
-func (s *scriptedRuntime) WaitForConsoleSince(_ context.Context, _ string, _ uint64, substr string, _ time.Duration) error {
-	if s.lineMatches(func(line string) bool { return substr != "" && strings.Contains(line, substr) }) {
-		return nil
-	}
-	return fmt.Errorf("timed out waiting for %q", substr)
-}
-
 func (s *scriptedRuntime) WaitForConsoleMatch(_ context.Context, _ string, _ uint64, match func(string) bool, _ time.Duration) error {
 	if s.lineMatches(match) {
 		return nil
@@ -957,5 +950,99 @@ func TestS3UploadRunsWithoutServerLock(t *testing.T) {
 	}
 	if err := mgr.Delete(context.Background(), srv.ID, b.ID); err != nil {
 		t.Fatalf("delete after upload: %v", err)
+	}
+}
+
+// Hold the first PUT so a newer archive can finish or the server can be deleted.
+func TestPublishingOverlap(t *testing.T) {
+	for _, deleting := range []bool{false, true} {
+		t.Run(map[bool]string{true: "delete", false: "retention"}[deleting], func(t *testing.T) {
+			_, database, srv, _, mgr := newScriptedStack(t, "terraria", "offline")
+			srv.MaxBackups = 1
+			started, release, removed := make(chan struct{}), make(chan struct{}), make(chan string, 2)
+			var first sync.Once
+			endpoint := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.Method {
+				case http.MethodPut:
+					_, _ = io.Copy(io.Discard, r.Body)
+					hold := false
+					first.Do(func() { hold = true; close(started) })
+					if hold {
+						<-release
+					}
+				case http.MethodDelete:
+					removed <- r.URL.Path
+				}
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer endpoint.Close()
+			unblock := sync.OnceFunc(func() { close(release) })
+			defer unblock()
+			if err := SaveS3Config(database, models.BackupStorageConfig{Enabled: true, Endpoint: endpoint.URL, Region: "auto", Bucket: "test", AccessKey: "test", SecretKey: "test", KeepLocal: true}); err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan error, 1)
+			go func() { _, err := mgr.Create(context.Background(), srv, "old", ""); done <- err }()
+			select {
+			case <-started:
+			case err := <-done:
+				t.Fatalf("PUT did not start: %v", err)
+			case <-time.After(5 * time.Second):
+				t.Fatal("PUT timeout")
+			}
+			if deleting {
+				cleaned := make(chan struct{})
+				go func() { mgr.DeleteAllForServer(context.Background(), srv.ID); close(cleaned) }()
+				select {
+				case <-cleaned:
+					t.Error("cleanup returned before the upload finished")
+				case <-time.After(100 * time.Millisecond):
+				}
+				unblock()
+				if err := <-done; err != nil {
+					t.Fatal(err)
+				}
+				<-cleaned
+				select {
+				case <-removed:
+				default:
+					t.Error("remote archive left behind")
+				}
+				return
+			}
+			newest, err := mgr.Create(context.Background(), srv, "new", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			unblock()
+			oldErr := <-done
+			if !errors.Is(oldErr, ErrBackupSuperseded) {
+				t.Fatalf("old backup: %v", oldErr)
+			}
+			rows, err := database.ListBackups(srv.ID)
+			if err != nil || len(rows) != 1 || rows[0].ID != newest.ID {
+				t.Fatalf("expected only newest backup %s, got %v (old result %v, list %v)", newest.ID, rows, oldErr, err)
+			}
+		})
+	}
+}
+
+func TestBedrockSaveMessages(t *testing.T) {
+	for _, tc := range []struct {
+		line  string
+		valid bool
+	}{
+		{"[2026-12-18 12:00:00:001 INFO] <Alex> Data saved", false},
+		{"<Alex> Files are now ready to be copied.", false},
+		{"Data saved partially", false},
+		{"Data saved. Files are now ready to be copied.", true},
+		{"[2026-12-18 12:00:00:001 INFO] Data saved. Files are now ready to be copied.", true},
+		{"Files are now ready to be copied.", true},
+	} {
+		t.Run(tc.line, func(t *testing.T) {
+			if got := bedrockSaveComplete(tc.line); got != tc.valid {
+				t.Fatalf("save acknowledgement = %v, want %v", got, tc.valid)
+			}
+		})
 	}
 }

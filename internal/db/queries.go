@@ -1110,9 +1110,11 @@ func (d *DB) UpdateSchedule(s *models.Schedule) error {
 	return nil
 }
 
-func (d *DB) UpdateScheduleTimes(id string, lastRun, nextRun *time.Time) error {
-	_, err := d.sql.Exec(`UPDATE schedules SET last_run_at = ?, next_run_at = ?, updated_at = ? WHERE id = ?`,
-		lastRun, nextRun, time.Now().UTC(), id)
+// UpdateScheduleTimes only updates the revision that started the run.
+// updated_at identifies configuration edits, not bookkeeping by the scheduler.
+func (d *DB) UpdateScheduleTimes(s *models.Schedule, lastRun, nextRun *time.Time) error {
+	_, err := d.sql.Exec(`UPDATE schedules SET last_run_at = COALESCE(?,last_run_at), next_run_at = ?
+        WHERE id = ? AND updated_at = ?`, lastRun, nextRun, s.ID, s.UpdatedAt)
 	return err
 }
 

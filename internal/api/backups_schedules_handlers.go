@@ -47,6 +47,10 @@ func (s *Server) handleCreateBackup(w http.ResponseWriter, r *http.Request) {
 	_ = decodeJSON(r, &req)
 	b, err := s.backups.Create(r.Context(), srv, req.Name, req.Notes)
 	if err != nil {
+		if errors.Is(err, backups.ErrBackupSuperseded) {
+			writeError(w, http.StatusConflict, err.Error())
+			return
+		}
 		// A finished local archive is usable even when the remote upload or
 		// S3 configuration failed. Tell the panel so it can warn and reload.
 		if b != nil && b.Status == "ready" && b.Storage != "s3" {

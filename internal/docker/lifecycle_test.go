@@ -214,3 +214,67 @@ func TestKillDoesNotWaitForServerLock(t *testing.T) {
 		t.Fatalf("status after Kill = %q, want offline", got)
 	}
 }
+
+type pausedImageCheck struct {
+	Engine
+	entered, resume chan struct{}
+}
+
+func (e *pausedImageCheck) ImageExists(ctx context.Context, ref string) (bool, error) {
+	close(e.entered)
+	<-e.resume
+	return true, nil
+}
+
+func TestKillDuringPreparation(t *testing.T) {
+	mgr, database, eng := newTestManager(t)
+	if err := database.CreateUser(&models.User{ID: "u", Username: "admin", Email: "admin@example.test", Role: models.RoleAdmin}); err != nil {
+		t.Fatal(err)
+	}
+	srv := &models.Server{ID: "kill-prep", ShortID: "killprep", OwnerID: "u", Game: "valheim", Variant: "public", Name: "Test", Port: 2456, Protocol: "udp", MemoryMB: 1024, CPULimit: 1}
+	if err := database.CreateServer(srv); err != nil {
+		t.Fatal(err)
+	}
+	gate := &pausedImageCheck{eng, make(chan struct{}), make(chan struct{})}
+	mgr.engine = gate
+	snapshot := *srv
+	done := make(chan error, 1)
+	go func() { done <- mgr.Start(context.Background(), srv) }()
+	select {
+	case <-gate.entered:
+	case err := <-done:
+		t.Fatalf("start: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timeout")
+	}
+	err := mgr.Kill(context.Background(), &snapshot)
+	close(gate.resume)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err == nil {
+		t.Error("start succeeded after Kill")
+	}
+	if status := mgr.GetStatus(srv.ID); status != "offline" {
+		t.Errorf("status after Kill: %s", status)
+	}
+	if running, err := mgr.ContainerRunning(context.Background(), srv); err != nil || running {
+		t.Errorf("running=%v err=%v", running, err)
+	}
+
+	// A fresh operation may start again. A recovery inside an operation
+	// already holding the lock when Kill arrives may not.
+	mgr.engine = eng
+	err = mgr.WithServerLock(srv.ID, func() error {
+		if err := mgr.Kill(t.Context(), &snapshot); err != nil {
+			return err
+		}
+		return mgr.StartLocked(t.Context(), srv)
+	})
+	if err != context.Canceled {
+		t.Fatalf("recovery after Kill: %v", err)
+	}
+	if err := mgr.Start(t.Context(), srv); err != nil {
+		t.Fatalf("fresh start: %v", err)
+	}
+}

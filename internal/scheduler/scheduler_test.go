@@ -120,6 +120,18 @@ func TestScheduleValidationAndRunNow(t *testing.T) {
 	if err != nil || run.Status != "success" {
 		t.Fatalf("RunNow failed: run=%+v err=%v", run, err)
 	}
+	stored, err := database.GetSchedule(sc.ID)
+	if err != nil || stored.LastRunAt == nil || stored.NextRunAt == nil {
+		t.Fatalf("schedule times after run: %+v, %v", stored, err)
+	}
+	revision := stored.UpdatedAt
+	stored.Name = "Edited"
+	if err := database.UpdateSchedule(stored); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.run(sc.ID, &revision); !errors.Is(err, context.Canceled) {
+		t.Fatalf("stale cron callback: %v", err)
+	}
 	bks, err := database.ListBackups(srv.ID)
 	if err != nil || len(bks) != 1 {
 		t.Fatalf("expected 1 backup from schedule, got %d (err=%v)", len(bks), err)
@@ -254,5 +266,88 @@ func TestScheduleDelayDoesNotHoldServerLock(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("removing the schedule did not cancel the waiting run")
+	}
+}
+
+func TestDisableQueuedAction(t *testing.T) {
+	for _, action := range []string{"stop", "backup"} {
+		t.Run(action, func(t *testing.T) { testDisableQueuedAction(t, action, false) })
+		t.Run(action+"-deleted", func(t *testing.T) { testDisableQueuedAction(t, action, true) })
+	}
+}
+
+func testDisableQueuedAction(t *testing.T, action string, remove bool) {
+	cfg := &config.Config{DataDir: t.TempDir()}
+	cfg.HostDataDir = cfg.DataDir
+	database, err := db.Open(cfg.DataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	if err := database.CreateUser(&models.User{ID: "admin", Username: "admin", Email: "admin@example.test", Role: models.RoleAdmin}); err != nil {
+		t.Fatal(err)
+	}
+	srv := &models.Server{
+		ID: "server", ShortID: "test1234", OwnerID: "admin", Name: "SMP",
+		Game: "minecraft-java", Variant: "paper", Version: "1.21.4", Status: "offline",
+	}
+	if err := database.CreateServer(srv); err != nil {
+		t.Fatal(err)
+	}
+	sched := &models.Schedule{
+		ID: "delayed", ServerID: srv.ID, Name: "Delayed stop", CronExpr: "0 4 * * *", Enabled: true,
+		Actions: []models.ScheduleAction{{Type: action}},
+	}
+	if err := database.CreateSchedule(sched); err != nil {
+		t.Fatal(err)
+	}
+	runtime := docker.NewManager(cfg, database, docker.NewMockEngine(), games.NewRegistry())
+	svc := NewService(database, runtime, backups.NewManager(cfg, database, runtime), nil)
+	if err := svc.SyncSchedule(sched); err != nil {
+		t.Fatal(err)
+	}
+
+	done := make(chan error, 1)
+	err = runtime.WithServerLock(srv.ID, func() error {
+		go func() { _, err := svc.RunNow(context.Background(), sched.ID); done <- err }()
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			runs, e := database.ListScheduleRuns(sched.ID, 1)
+			if e != nil {
+				return e
+			}
+			if len(runs) > 0 {
+				break
+			}
+			if time.Now().After(deadline) {
+				return errors.New("run did not start")
+			}
+			time.Sleep(time.Millisecond)
+		}
+		if remove {
+			// Delete before notifying the service to exercise the database check.
+			return database.DeleteSchedule(sched.ID)
+		}
+		sched.Enabled = false
+		if err := database.UpdateSchedule(sched); err != nil {
+			return err
+		}
+		return svc.SyncSchedule(sched)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Errorf("queued action was not cancelled: %v", err)
+	}
+	if remove {
+		return
+	}
+	got, err := database.GetSchedule(sched.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.NextRunAt != nil {
+		t.Error("old run assigned a next run to disabled schedule")
 	}
 }

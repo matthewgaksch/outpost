@@ -91,11 +91,31 @@ func terrariaSaveComplete(line string) bool {
 // operation lock held; the upload to remote storage runs after the lock is
 // released, so power actions are not blocked for the length of the upload.
 func (m *Manager) Create(ctx context.Context, srv *models.Server, name, notes string) (*models.Backup, error) {
-	if m.runtime == nil {
-		return m.createBody(ctx, srv, name, notes)
+	return m.CreateChecked(ctx, srv, name, notes, nil)
+}
+
+// CreateChecked runs the optional admission check on fresh server state after
+// acquiring the lock. Once admitted, cancellation of a schedule must not
+// interrupt the snapshot or hold the server lock through remote I/O.
+func (m *Manager) CreateChecked(ctx context.Context, srv *models.Server, name, notes string, check func(*models.Server) error) (*models.Backup, error) {
+	lock := func(fn func() error) error {
+		if m.runtime == nil {
+			return fn()
+		}
+		return m.runtime.WithServerLock(srv.ID, fn)
 	}
 	var b *models.Backup
-	err := m.runtime.WithServerLock(srv.ID, func() error {
+	err := lock(func() error {
+		if check != nil {
+			fresh, err := m.db.GetServer(srv.ID)
+			if err != nil {
+				return err
+			}
+			if err := check(fresh); err != nil {
+				return err
+			}
+			srv = fresh
+		}
 		var e error
 		b, e = m.archiveBody(ctx, srv, name, notes)
 		if e == nil {
@@ -106,9 +126,7 @@ func (m *Manager) Create(ctx context.Context, srv *models.Server, name, notes st
 	if err != nil {
 		return nil, err
 	}
-	return m.publishBody(ctx, srv, b, func(prune func() error) error {
-		return m.runtime.WithServerLock(srv.ID, prune)
-	})
+	return m.publishBody(ctx, srv, b, lock)
 }
 
 // CreateUnderLock creates a backup. The caller must already hold the server operation lock.
@@ -245,7 +263,12 @@ func (m *Manager) publishBody(ctx context.Context, srv *models.Server, b *models
 	defer m.setPublishing(b.ID, false)
 	archivePath, size, sum := b.FilePath, b.SizeBytes, b.SHA256
 	prune := func() error {
-		return withLock(func() error { return m.pruneExcessBackups(ctx, srv, b.ID) })
+		return withLock(func() error {
+			// Ready rows are ordered by creation, not PUT completion. Allow
+			// this row to be pruned if a newer snapshot has overtaken it.
+			m.setPublishing(b.ID, false)
+			return m.pruneExcessBackups(ctx, srv, b.ID)
+		})
 	}
 
 	s3Cfg := m.loadS3()
@@ -301,6 +324,9 @@ func (m *Manager) publishBody(ctx context.Context, srv *models.Server, b *models
 		if err := removeLocalArchive(archivePath); err != nil && !os.IsNotExist(err) {
 			perr := prune()
 			msg := fmt.Sprintf("backup %s is stored in s3 at %s; deleting the local archive failed: %v", b.ID, remoteKey, err)
+			if errors.Is(perr, ErrBackupSuperseded) {
+				return nil, perr
+			}
 			if perr != nil {
 				return b, fmt.Errorf("%s; pruning old backups: %w", msg, perr)
 			}
@@ -334,6 +360,9 @@ func (m *Manager) readyLocalWithWarning(prune func() error, b *models.Backup, si
 		return nil, err
 	}
 	if err := prune(); err != nil {
+		if errors.Is(err, ErrBackupSuperseded) {
+			return nil, err
+		}
 		return b, fmt.Errorf("%v; pruning old backups: %w", warn, err)
 	}
 	return b, warn
@@ -369,9 +398,9 @@ func (m *Manager) flushWorld(ctx context.Context, srv *models.Server) error {
 				return fmt.Errorf("save query failed: %w", err)
 			}
 			waitCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-			err := m.runtime.WaitForConsoleSince(waitCtx, srv.ID, mark, "Data saved", 2*time.Second)
+			err := m.runtime.WaitForConsoleMatch(waitCtx, srv.ID, mark, bedrockSaveComplete, 2*time.Second)
 			cancel()
-			if err == nil || m.runtimeHas(srv.ID, mark, "Files are now ready") {
+			if err == nil {
 				break
 			}
 			if time.Now().After(deadline) {
@@ -392,14 +421,18 @@ func (m *Manager) flushWorld(ctx context.Context, srv *models.Server) error {
 	return nil
 }
 
-func (m *Manager) runtimeHas(serverID string, mark uint64, substr string) bool {
-	if m.runtime == nil {
-		return false
+// Bedrock emits either raw command replies or timestamped INFO lines.
+// Never strip arbitrary prefixes: chat and progress lines are not acknowledgements.
+var bedrockInfoPrefix = regexp.MustCompile(`^\[[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}([:.][0-9]+)? INFO\]\s*`)
+
+func bedrockSaveComplete(line string) bool {
+	line = strings.TrimSpace(ansiEscape.ReplaceAllString(line, ""))
+	msg := bedrockInfoPrefix.ReplaceAllString(line, "")
+	switch strings.TrimSuffix(msg, ".") {
+	case "Data saved", "Files are now ready", "Files are now ready to be copied", "Data saved. Files are now ready to be copied":
+		return true
 	}
-	// WaitForConsoleSince with a tiny timeout probes the buffer.
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
-	defer cancel()
-	return m.runtime.WaitForConsoleSince(ctx, serverID, mark, substr, 20*time.Millisecond) == nil
+	return false
 }
 
 func (m *Manager) pruneExcessBackups(ctx context.Context, srv *models.Server, keepID string) error {
@@ -418,7 +451,13 @@ func (m *Manager) pruneExcessBackups(ctx context.Context, srv *models.Server, ke
 	}
 	excess := len(ready) - srv.MaxBackups
 	for i := len(ready) - 1; i >= 0 && excess > 0; i-- {
-		if ready[i].Locked || ready[i].ID == keepID {
+		// Always retain the newest recovery point, even if older locked
+		// backups consume the whole quota. A pending publisher will prune
+		// when it takes the lock, so do not evict a newer row in its place.
+		if i == 0 || m.isPublishing(ready[i].ID) {
+			break
+		}
+		if ready[i].Locked {
 			continue
 		}
 		if err := m.deleteBody(ctx, srv.ID, ready[i].ID); err == nil {
@@ -434,7 +473,10 @@ func (m *Manager) pruneExcessBackups(ctx context.Context, srv *models.Server, ke
 		return nil
 	}
 	if _, err := m.db.GetBackup(keepID); err != nil {
-		return fmt.Errorf("backup %s was removed during retention", keepID)
+		if errors.Is(err, db.ErrNotFound) {
+			return ErrBackupSuperseded
+		}
+		return err
 	}
 	return nil
 }
