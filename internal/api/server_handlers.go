@@ -445,7 +445,7 @@ func (s *Server) handleUpdateServer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	isAdmin := u.Role == models.RoleAdmin
+	isAdmin := hasAdminAccess(r)
 	if !isAdmin && (req.EnableNetherNet || req.Port != nil || req.ExtraPorts != nil || req.BindLoopback != nil || req.MemoryMB != nil || req.MemoryOverheadMB != nil || req.CPULimit != nil || req.MaxBackups != nil || req.JavaVersion != nil || req.ExtraArgs != nil || req.RestartPolicy != nil) {
 		writeError(w, http.StatusForbidden, "only administrators can modify server resources, ports, retention, or JVM flags")
 		return
@@ -590,7 +590,7 @@ func (s *Server) handleDeleteServer(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if u.Role != models.RoleAdmin && srv.OwnerID != u.ID {
+	if !hasAdminAccess(r) && srv.OwnerID != u.ID {
 		writeError(w, http.StatusForbidden, "only the owner or an admin can delete a server")
 		return
 	}
@@ -907,7 +907,7 @@ func (s *Server) handleReinstallServer(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid JSON")
 		return
 	}
-	if req.WipeFiles && u.Role != models.RoleAdmin && srv.OwnerID != u.ID {
+	if req.WipeFiles && !hasAdminAccess(r) && srv.OwnerID != u.ID {
 		writeError(w, http.StatusForbidden, "only the server owner or an admin can wipe server files during reinstall")
 		return
 	}

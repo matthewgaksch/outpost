@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"math"
 	"net/http"
 	"regexp"
 	"slices"
@@ -55,7 +56,7 @@ func (t *mcpTool) required() []string {
 	return out
 }
 
-func (t *mcpTool) descriptor() map[string]any {
+func (t *mcpTool) inputSchema() map[string]any {
 	props := map[string]any{}
 	for k, v := range t.Props {
 		props[k] = v
@@ -65,15 +66,19 @@ func (t *mcpTool) descriptor() map[string]any {
 			props[p] = str(paramDescriptions[p])
 		}
 	}
-	schema := map[string]any{"type": "object", "properties": props}
+	schema := map[string]any{"type": "object", "properties": props, "additionalProperties": false}
 	if req := t.required(); len(req) > 0 {
 		schema["required"] = req
 	}
+	return schema
+}
+
+func (t *mcpTool) descriptor() map[string]any {
 	return map[string]any{
 		"name":        t.Name,
 		"title":       t.Title,
 		"description": t.Description,
-		"inputSchema": schema,
+		"inputSchema": t.inputSchema(),
 		"annotations": map[string]any{
 			"title":           t.Title,
 			"readOnlyHint":    t.ReadOnly,
@@ -92,7 +97,59 @@ var paramDescriptions = map[string]string{
 	"game":        "Game ID from list_games, for example minecraft-java.",
 }
 
-// JSON Schema helpers.
+// Validate the schema subset used by the tool catalog before passing any
+// arguments to REST. Go's JSON struct decoder also accepts case aliases.
+func validMCPInput(schema map[string]any, value any) bool {
+	switch schema["type"] {
+	case "string":
+		v, ok := value.(string)
+		choices, limited := schema["enum"].([]string)
+		return ok && (!limited || slices.Contains(choices, v))
+	case "integer", "number":
+		v, ok := value.(float64)
+		return ok && (schema["type"] == "number" || math.Trunc(v) == v && math.Abs(v) < 1<<53)
+	case "boolean":
+		_, ok := value.(bool)
+		return ok
+	case "array":
+		items, ok := value.([]any)
+		if !ok {
+			return false
+		}
+		itemSchema, _ := schema["items"].(map[string]any)
+		for _, item := range items {
+			if !validMCPInput(itemSchema, item) {
+				return false
+			}
+		}
+		return true
+	case "object":
+		obj, ok := value.(map[string]any)
+		if !ok {
+			return false
+		}
+		required, _ := schema["required"].([]string)
+		for _, k := range required {
+			if _, exists := obj[k]; !exists {
+				return false
+			}
+		}
+		props, _ := schema["properties"].(map[string]any)
+		for k, v := range obj {
+			field, ok := props[k].(map[string]any)
+			if !ok {
+				field, _ = schema["additionalProperties"].(map[string]any)
+			}
+			if !validMCPInput(field, v) {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
 func str(desc string) map[string]any { return map[string]any{"type": "string", "description": desc} }
 func integer(desc string) map[string]any {
 	return map[string]any{"type": "integer", "description": desc}
@@ -108,7 +165,7 @@ func array(desc string, items map[string]any) map[string]any {
 	return map[string]any{"type": "array", "description": desc, "items": items}
 }
 func object(desc string, props map[string]any, required ...string) map[string]any {
-	o := map[string]any{"type": "object", "description": desc, "properties": props}
+	o := map[string]any{"type": "object", "description": desc, "properties": props, "additionalProperties": false}
 	if len(required) > 0 {
 		o["required"] = required
 	}
@@ -136,7 +193,7 @@ var mcpToolList = []*mcpTool{
 	// --- Panel ---
 	{
 		Name: "get_system_info", Title: "Get system info",
-		Description: "Outpost version, Docker connection, SFTP address and server counts. Administrators also get host CPU, memory and allocation totals.",
+		Description: "Outpost version, Docker connection, SFTP address and server counts. Admin-scoped keys also get host CPU, memory and allocation totals.",
 		Method:      http.MethodGet, Path: "/api/system/info",
 		Level: auth.ScopeRead, ReadOnly: true, Idempotent: true,
 	},
@@ -198,7 +255,7 @@ var mcpToolList = []*mcpTool{
 	},
 	{
 		Name: "update_server", Title: "Update server settings",
-		Description: "Change a server's name, ports, resources and startup options. Only fields you pass change. Ports, resources, retention, Java version and launch arguments need an administrator. Some changes apply on the next restart.",
+		Description: "Change a server's name, ports, resources and startup options. Only fields you pass change. Ports, resources, retention, Java version and launch arguments need admin scope. Some changes apply on the next restart.",
 		Method:      http.MethodPut, Path: "/api/servers/{server_id}",
 		Props: map[string]any{
 			"name":               str("Display name."),
@@ -647,7 +704,7 @@ var mcpToolList = []*mcpTool{
 	},
 	{
 		Name: "update_user", Title: "Update user",
-		Description: "Change a user's username or email. Administrators only. Passwords and roles can only be changed from a signed-in session, not with an API key.",
+		Description: "Change a regular user's username or email. Administrators only. Passwords and roles can only be changed from a signed-in session, not with an API key.",
 		Method:      http.MethodPut, Path: "/api/users/{user_id}",
 		Props: map[string]any{
 			"username": str("New username."),
@@ -657,7 +714,7 @@ var mcpToolList = []*mcpTool{
 	},
 	{
 		Name: "delete_user", Title: "Delete user",
-		Description: "Delete a user account. Administrators only. Cannot be undone.",
+		Description: "Delete a regular user account. Administrators only. Cannot be undone.",
 		Method:      http.MethodDelete, Path: "/api/users/{user_id}",
 		Level: auth.ScopeAdmin, Destructive: true,
 	},

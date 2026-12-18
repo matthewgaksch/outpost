@@ -105,6 +105,12 @@ func TestVelocityProxyEndToEndFlow(t *testing.T) {
 	}
 	cobbleID := cobbleRes["id"].(string)
 
+	writeKey := createTestAPIKey(t, client, base, adminToken, "write")
+	resp, _ = doJSONReq(t, client, "POST", base+"/api/servers/"+velID+"/proxy/routes", writeKey, map[string]any{"name": "blocked", "backend_server_id": lobbyID})
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("write key proxy route: %d", resp.StatusCode)
+	}
+
 	// 3. Non-admin cannot add proxy routes (403) and cannot enumerate unlinked servers on GET /proxy/network
 	resp, _ = doJSONReq(t, client, "POST", base+"/api/servers/"+velID+"/proxy/routes", modToken, map[string]any{
 		"name": "lobby", "backend_server_id": lobbyID, "domains": []string{"mc.example.test"}, "is_default": true,

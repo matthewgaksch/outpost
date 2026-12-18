@@ -1409,7 +1409,9 @@ func (d *DB) GetAPIKeyByID(id string) (*models.APIKey, error) {
 	if err != nil {
 		return nil, err
 	}
-	_ = json.Unmarshal([]byte(scopesRaw), &k.Scopes)
+	if err := json.Unmarshal([]byte(scopesRaw), &k.Scopes); err != nil {
+		return nil, err
+	}
 	return &k, nil
 }
 
@@ -1431,7 +1433,9 @@ func (d *DB) GetAPIKeyByHash(hash string) (*models.APIKey, error) {
 		t := lastUsed.Time
 		k.LastUsedAt = &t
 	}
-	_ = json.Unmarshal([]byte(scopesRaw), &k.Scopes)
+	if err := json.Unmarshal([]byte(scopesRaw), &k.Scopes); err != nil {
+		return nil, err
+	}
 	return &k, nil
 }
 

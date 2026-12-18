@@ -18,19 +18,22 @@ In the panel open **Settings → API Keys → Create Key** and copy the
 | --- | --- |
 | `read` | List and inspect servers, read files, the console, backups and schedules |
 | `write` | Also power actions, console commands, settings, files, backups and schedules |
-| `admin` | Also creating servers, managing regular users, backup storage and panel updates. Administrators only |
+| `admin` | Also creating servers, changing resource limits, viewing host details, managing regular users and backup storage, and checking for panel updates. Administrators only |
 
 The agent acts as the key's owner. A sub-user's key can only reach the
 servers shared with them and only with the permissions granted there, exactly
-as in the web panel. Agents only see the tools their key can use.
+as in the web panel. The tool list reflects the key's scopes and the owner's
+role. Outpost checks access to the selected server on each call.
+
+An administrator's `write` key can rename a server or change automatic
+startup. Changing ports, resource limits, retention, JVM flags or restart
+policy requires `admin` scope. Deleting a server or wiping its files on
+reinstall requires server ownership or an administrator with `admin` scope.
 
 Use a separate key per agent so you can revoke one without the others.
-
-Some changes always need someone signed in to the panel, so no API key can
-make them: changing any user's password or role, creating an administrator,
-two-factor settings, SSH keys and API keys. A leaked key therefore cannot be
-turned into a login. The endpoint accepts only API keys, never a browser
-session or login token.
+Only a signed-in administrator can create, edit or delete administrator
+accounts. Changes to passwords, roles, two-factor settings, SSH keys and
+API keys also require an interactive session.
 
 ## 2. Add Outpost to your agent
 
@@ -85,10 +88,10 @@ curl -s https://outpost.example.com/api/mcp -H "Authorization: Bearer opk_YOUR_K
 | Access | `list_subusers`, `add_subuser`, `update_subuser`, `remove_subuser`, `get_public_page`, `update_public_page` |
 | Administration | `list_users`, `create_user`, `update_user`, `delete_user`, `list_audit_logs`, `get_backup_storage`, `update_backup_storage`, `check_panel_update` |
 
-Tools that delete or overwrite data are marked destructive, so clients that
-honour MCP tool annotations ask before running them. Every tool call goes
-through the same checks and audit log as the web panel; changes show the key
-owner as the actor.
+Treat destructive tool annotations as client hints. Configure your agent to
+ask before deleting or overwriting data. Use the exact argument names and
+types in the tool schema. Outpost rejects undeclared fields, including
+unknown fields inside schedule steps and port definitions.
 
 ## Security notes
 
@@ -100,8 +103,8 @@ owner as the actor.
   list or get tool.
 - Power actions return as soon as they are queued; `get_server` shows when the
   server is up or down.
-- The audit log names the key's owner as the actor; it does not say which key
-  made the change.
-- Revoking a key in **Settings → API Keys** cuts off the agent at once.
+- The audit log identifies the key's owner. It omits the individual key.
+- Revoking a key in **Settings → API Keys** blocks subsequent tool calls,
+  including console reads in the same batch. Work already admitted may finish.
 - An agent can do anything its key allows. Give agents `read` keys unless
   they need to change things, and avoid `admin` keys for unattended agents.

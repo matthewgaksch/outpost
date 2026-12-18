@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/matthewgaksch/outpost/internal/auth"
 	"github.com/matthewgaksch/outpost/internal/config"
@@ -68,7 +69,7 @@ type jsonRPCResponse struct {
 // mcpCaller is the authenticated identity behind one MCP request.
 type mcpCaller struct {
 	user          *models.User
-	scopes        []string // nil for a signed-in session token
+	scopes        []string
 	authorization string
 	remoteAddr    string
 	host          string
@@ -76,23 +77,19 @@ type mcpCaller struct {
 	forwarded     http.Header
 }
 
-func (c *mcpCaller) hasScope(scope string) bool {
-	if c.scopes == nil {
-		return true
-	}
-	return auth.HasScope(c.scopes, scope)
-}
-
 // canUse reports whether the caller could ever succeed with a tool, so
 // tools/list only offers tools that fit the key's scopes and role.
 func (c *mcpCaller) canUse(t *mcpTool) bool {
+	if c.user == nil || !auth.HasScope(c.scopes, t.Level) {
+		return false
+	}
 	switch t.Level {
 	case auth.ScopeAdmin:
-		return c.user.Role == models.RoleAdmin && c.hasScope(auth.ScopeAdmin)
-	case auth.ScopeWrite:
-		return c.hasScope(auth.ScopeWrite)
+		return c.user.Role == models.RoleAdmin
+	case auth.ScopeWrite, auth.ScopeRead:
+		return true
 	default:
-		return c.hasScope(auth.ScopeRead)
+		return false
 	}
 }
 
@@ -111,7 +108,7 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 	// Only API keys: a browser session cookie or a login token must never
 	// drive tools, so every call is bound by an API key's scopes and the
 	// account-security routes stay out of reach.
-	if !hasBearerAuth(r) || !strings.HasPrefix(requestToken(r), "opk_") {
+	if len(r.Header.Values("Authorization")) != 1 || !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer opk_") {
 		w.Header().Set("WWW-Authenticate", `Bearer realm="outpost"`)
 		writeError(w, http.StatusUnauthorized, "send an Outpost API key as a bearer token (Authorization: Bearer opk_...)")
 		return
@@ -283,6 +280,14 @@ func (s *Server) mcpHandleMessage(ctx context.Context, caller *mcpCaller, raw js
 
 // mcpToolResult is the result of a tools/call.
 func mcpToolResult(text string, isError bool) map[string]any {
+	if len(text) > mcpMaxResultBytes {
+		const suffix = "\n[output truncated]"
+		end := mcpMaxResultBytes - len(suffix)
+		for end > 0 && !utf8.RuneStart(text[end]) {
+			end--
+		}
+		text = text[:end] + suffix
+	}
 	return map[string]any{
 		"content": []map[string]any{{"type": "text", "text": text}},
 		"isError": isError,
@@ -308,8 +313,24 @@ func (s *Server) mcpCallTool(ctx context.Context, caller *mcpCaller, t *mcpTool,
 			return mcpToolResult("missing required argument: "+name, true)
 		}
 	}
+	if !validMCPInput(t.inputSchema(), args) {
+		return mcpToolResult("arguments do not match the tool input schema", true)
+	}
 	if t.Native != nil {
-		text, err := t.Native(s, ctx, caller, args)
+		// REST routes authenticate on each dispatch. Do the same for native
+		// tools, including after a long-running earlier call in a batch.
+		req := &http.Request{Header: make(http.Header)}
+		req.Header.Set("Authorization", caller.authorization)
+		u, scopes, keyID, _, err := s.authenticateRequestSession(req)
+		if err != nil || keyID == "" || u.ID != caller.user.ID {
+			return mcpToolResult("authentication required", true)
+		}
+		fresh := *caller
+		fresh.user, fresh.scopes = u, scopes
+		if !fresh.canUse(t) {
+			return mcpToolResult("insufficient API key scope", true)
+		}
+		text, err := t.Native(s, ctx, &fresh, args)
 		if err != nil {
 			return mcpToolResult(err.Error(), true)
 		}
@@ -342,9 +363,6 @@ func mcpRESTResult(status int, body []byte) map[string]any {
 	}
 	if text == "" || text == "null" {
 		text = `{"ok":true}`
-	}
-	if len(text) > mcpMaxResultBytes {
-		text = text[:mcpMaxResultBytes] + "\n[output truncated]"
 	}
 	return mcpToolResult(text, false)
 }
@@ -468,8 +486,8 @@ func (b *bufferedResponse) WriteHeader(code int) {
 
 func (b *bufferedResponse) Write(p []byte) (int, error) {
 	b.wrote = true
-	if b.body.Len() >= mcpMaxResultBytes+1 {
-		return len(p), nil
-	}
-	return b.body.Write(p)
+	// Keep one byte past the limit to signal truncation even on a single large write.
+	remaining := mcpMaxResultBytes + 1 - b.body.Len()
+	_, err := b.body.Write(p[:min(len(p), remaining)])
+	return len(p), err
 }

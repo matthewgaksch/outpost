@@ -9,6 +9,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/matthewgaksch/outpost/internal/auth"
 )
 
 type mcpTestClient struct {
@@ -103,7 +105,7 @@ func createTestAPIKey(t *testing.T, client *http.Client, base, sessionToken stri
 }
 
 func TestMCPEndpoint(t *testing.T) {
-	_, client, base := newTestAPI(t)
+	panel, client, base := newTestAPI(t)
 	resp, body := doJSONReq(t, client, "POST", base+"/api/auth/setup", "", map[string]string{
 		"username": "admin", "email": "admin@example.test", "password": "fixture-password",
 	})
@@ -124,6 +126,93 @@ func TestMCPEndpoint(t *testing.T) {
 	readKey := createTestAPIKey(t, client, base, adminSession, "read")
 	writeKey := createTestAPIKey(t, client, base, adminSession, "read", "write")
 	adminKey := createTestAPIKey(t, client, base, adminSession, "admin")
+
+	t.Run("administrator privileges require admin scope", func(t *testing.T) {
+		c := &mcpTestClient{t: t, client: client, url: mcpURL, token: writeKey}
+		if text, failed := c.call("get_system_info", nil); failed || strings.Contains(text, `"hostname"`) {
+			t.Error("non-admin key received privileged system information or failed")
+		}
+		if _, failed := c.call("update_server", map[string]any{"server_id": srvID, "memory_mb": 2048, "name": "unauthorized"}); !failed {
+			t.Error("write key changed administrator settings")
+		}
+		resp, _ := doJSONReq(t, client, "PUT", base+"/api/servers/"+srvID, writeKey, map[string]any{"extra_args": "-Xmx1G"})
+		if resp.StatusCode != http.StatusForbidden {
+			t.Errorf("REST resource change: %d", resp.StatusCode)
+		}
+		srv, err := panel.db.GetServer(srvID)
+		if err != nil || srv.MemoryMB != 1024 || srv.Name != "SMP" || srv.ExtraArgs != "" {
+			t.Error("rejected update changed server")
+		}
+		c.token = adminKey
+		if _, failed := c.call("update_server", map[string]any{"server_id": srvID, "memory_mb": 1024}); failed {
+			t.Error("admin scope cannot update resources")
+		}
+	})
+	t.Run("undeclared fields and invalid values are rejected", func(t *testing.T) {
+		c := &mcpTestClient{t: t, client: client, url: mcpURL, token: adminKey}
+		for _, args := range []map[string]any{
+			{"server_id": srvID, "Name": "SMP"},
+			{"server_id": srvID, "enable_nethernet": false},
+			{"server_id": srvID, "extra_ports": []any{map[string]any{"port": 29998, "protocol": "tcp", "hidden": true}}},
+			{"server_id": srvID, "auto_start": nil},
+		} {
+			if _, failed := c.call("update_server", args); !failed {
+				t.Errorf("accepted %v", args)
+			}
+		}
+		if _, failed := c.call("get_server_console", map[string]any{"server_id": srvID, "lines": "10"}); !failed {
+			t.Error("accepted wrong native argument type")
+		}
+	})
+	t.Run("native calls recheck key revocation", func(t *testing.T) {
+		key := createTestAPIKey(t, client, base, adminSession, "read")
+		ak, err := panel.db.GetAPIKeyByHash(auth.HashAPIKey(key))
+		if err != nil {
+			t.Fatal(err)
+		}
+		u, err := panel.db.GetUserByID(ak.UserID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		caller := &mcpCaller{user: u, scopes: ak.Scopes, authorization: "Bearer " + key}
+		if err := panel.db.DeleteAPIKey(u.ID, ak.ID); err != nil {
+			t.Fatal(err)
+		}
+		res := panel.mcpCallTool(t.Context(), caller, mcpTools["get_server_console"], map[string]any{"server_id": srvID})
+		if res["isError"] != true {
+			t.Error("revoked key still reads console")
+		}
+	})
+
+	t.Run("keys without valid scopes fail closed", func(t *testing.T) {
+		resp, _ := doJSONReq(t, client, "POST", base+"/api/auth/api-keys", adminSession, map[string]any{"name": "invalid", "scopes": []string{"unknown"}})
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("invalid key creation: %d", resp.StatusCode)
+		}
+		ak, err := panel.db.GetAPIKeyByHash(auth.HashAPIKey(readKey))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, scopes := range [][]string{nil, {"unknown"}} {
+			raw, prefix, hash, err := auth.GenerateAPIKey()
+			if err != nil {
+				t.Fatal(err)
+			}
+			ak.ID, ak.KeyPrefix, ak.KeyHash, ak.Scopes = prefix, prefix, hash, scopes
+			if err := panel.db.CreateAPIKey(ak); err != nil {
+				t.Fatal(err)
+			}
+			r, _ := doJSONReq(t, client, "GET", base+"/api/auth/api-keys", raw, nil)
+			if r.StatusCode != http.StatusUnauthorized {
+				t.Errorf("interactive REST endpoint with invalid key: %d", r.StatusCode)
+			}
+			c := &mcpTestClient{t: t, client: client, url: mcpURL, token: raw}
+			r, _ = c.post(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`, nil)
+			if r.StatusCode != http.StatusUnauthorized {
+				t.Errorf("MCP with invalid key: %d", r.StatusCode)
+			}
+		}
+	})
 
 	t.Run("authentication", func(t *testing.T) {
 		anon := &mcpTestClient{t: t, client: client, url: mcpURL}
@@ -241,7 +330,8 @@ func TestMCPEndpoint(t *testing.T) {
 			t.Fatalf("update_server: %v %s", isErr, text)
 		}
 		// The route's own validation still applies.
-		if text, isErr = c.call("update_server", map[string]any{"server_id": srvID, "memory_mb": 1}); !isErr || !strings.Contains(text, "HTTP 400") {
+		admin := &mcpTestClient{t: t, client: client, url: mcpURL, token: adminKey}
+		if text, isErr = admin.call("update_server", map[string]any{"server_id": srvID, "memory_mb": 1}); !isErr || !strings.Contains(text, "HTTP 400") {
 			t.Fatalf("expected validation error, got %v %s", isErr, text)
 		}
 
@@ -391,7 +481,7 @@ func TestMCPHardening(t *testing.T) {
 		text, isErr := c.call("create_user", map[string]any{
 			"username": "sneaky", "email": "sneaky@example.test", "password": "fixture-password", "role": "admin",
 		})
-		if !isErr || !strings.Contains(text, "HTTP 403") {
+		if !isErr || !strings.Contains(text, "input schema") {
 			t.Fatalf("an API key must not create an administrator: %v %s", isErr, text)
 		}
 		text, isErr = c.call("create_user", map[string]any{
@@ -410,12 +500,21 @@ func TestMCPHardening(t *testing.T) {
 			{"user_id": helper.ID, "password": "attacker-password"},
 			{"user_id": helper.ID, "role": "admin"},
 		} {
-			if text, isErr = c.call("update_user", args); !isErr || !strings.Contains(text, "HTTP 403") {
+			if text, isErr = c.call("update_user", args); !isErr || !strings.Contains(text, "input schema") {
 				t.Fatalf("an API key must not change passwords or roles (%v): %v %s", args, isErr, text)
 			}
 		}
 		if text, isErr = c.call("update_user", map[string]any{"user_id": helper.ID, "email": "helper2@example.test"}); isErr {
 			t.Fatalf("an API key may change an email: %s", text)
+		}
+		if _, failed := c.call("update_user", map[string]any{"user_id": adminID, "email": "changed@example.test"}); !failed {
+			t.Error("key changed administrator identity")
+		}
+		if resp, _ := doJSONReq(t, client, "POST", base+"/api/users", adminKey, map[string]any{"username": "blocked", "email": "blocked@example.test", "password": "fixture-password", "role": "admin"}); resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("REST admin creation: %d", resp.StatusCode)
+		}
+		if resp, _ := doJSONReq(t, client, "PUT", base+"/api/users/"+helper.ID, adminKey, map[string]any{"role": "admin"}); resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("REST role change: %d", resp.StatusCode)
 		}
 		// The REST API enforces the same rule, and a signed-in session still can.
 		if resp, _ := doJSONReq(t, client, "PUT", base+"/api/users/"+adminID, adminKey, map[string]any{"password": "attacker-password"}); resp.StatusCode != http.StatusForbidden {
@@ -423,6 +522,9 @@ func TestMCPHardening(t *testing.T) {
 		}
 		if resp, _ := doJSONReq(t, client, "PUT", base+"/api/users/"+helper.ID, adminSession, map[string]any{"role": "admin"}); resp.StatusCode != http.StatusOK {
 			t.Fatalf("REST: a signed-in admin should change roles, got %d", resp.StatusCode)
+		}
+		if _, failed := c.call("delete_user", map[string]any{"user_id": helper.ID}); !failed {
+			t.Error("key deleted promoted administrator")
 		}
 		if resp, login := doJSONReq(t, client, "POST", base+"/api/auth/login", "", map[string]string{"login": "admin", "password": "fixture-password"}); resp.StatusCode != http.StatusOK {
 			t.Fatalf("admin password must be unchanged: %d %+v", resp.StatusCode, login)
@@ -475,4 +577,19 @@ func TestMCPHardening(t *testing.T) {
 			t.Fatal("a read should end with the MCP request")
 		}
 	})
+}
+
+func TestMCPResultLimits(t *testing.T) {
+	b := newBufferedResponse()
+	payload := bytes.Repeat([]byte("a"), mcpMaxResultBytes+4096)
+	if n, err := b.Write(payload); err != nil || n != len(payload) || b.body.Len() > mcpMaxResultBytes+1 {
+		t.Error("oversized single write was not capped")
+	}
+	for _, failed := range []bool{false, true} {
+		res := mcpToolResult(string(payload), failed)
+		text := res["content"].([]map[string]any)[0]["text"].(string)
+		if len(text) > mcpMaxResultBytes || !strings.Contains(text, "truncated") {
+			t.Error("uncapped tool result")
+		}
+	}
 }

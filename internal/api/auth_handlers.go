@@ -104,7 +104,7 @@ func (s *Server) handleSystemInfo(w http.ResponseWriter, r *http.Request) {
 		"total_servers":    len(servers),
 		"running_servers":  runningCount,
 	}
-	if u != nil && u.Role == models.RoleAdmin {
+	if hasAdminAccess(r) {
 		hostname, _ := os.Hostname()
 		resp["hostname"] = hostname
 		resp["commit"] = config.Commit
@@ -484,6 +484,18 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	var req struct {
+		Username string          `json:"username"`
+		Email    string          `json:"email"`
+		Password string          `json:"password"`
+		Role     models.UserRole `json:"role"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON")
+		return
+	}
+	s.usersMu.Lock()
+	defer s.usersMu.Unlock()
 	u, err := s.db.GetUserByID(id)
 	if err != nil {
 		if errors.Is(err, db.ErrNotFound) {
@@ -493,14 +505,8 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	var req struct {
-		Username string          `json:"username"`
-		Email    string          `json:"email"`
-		Password string          `json:"password"`
-		Role     models.UserRole `json:"role"`
-	}
-	if err := decodeJSON(r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid JSON")
+	if isAPIKeyRequest(r) && u.Role == models.RoleAdmin {
+		writeError(w, http.StatusForbidden, "editing an administrator requires a signed-in session")
 		return
 	}
 	// A leaked API key must not be able to take over accounts: password and
@@ -515,8 +521,6 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 	if strings.TrimSpace(req.Email) != "" {
 		u.Email = strings.TrimSpace(req.Email)
 	}
-	s.usersMu.Lock()
-	defer s.usersMu.Unlock()
 	if req.Role == models.RoleAdmin || req.Role == models.RoleUser {
 		if u.Role != req.Role {
 			if u.Role == models.RoleAdmin {
@@ -560,7 +564,20 @@ func (s *Server) handleDeleteUser(w http.ResponseWriter, r *http.Request) {
 	}
 	s.usersMu.Lock()
 	defer s.usersMu.Unlock()
-	if target, err := s.db.GetUserByID(id); err == nil && target.Role == models.RoleAdmin {
+	target, err := s.db.GetUserByID(id)
+	if err != nil {
+		if errors.Is(err, db.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "user not found")
+		} else {
+			writeError(w, http.StatusInternalServerError, "cannot verify account role")
+		}
+		return
+	}
+	if target.Role == models.RoleAdmin {
+		if isAPIKeyRequest(r) {
+			writeError(w, http.StatusForbidden, "deleting an administrator requires a signed-in session")
+			return
+		}
 		if admins, err := s.db.CountAdmins(); err != nil || admins <= 1 {
 			writeError(w, http.StatusBadRequest, "cannot remove the last administrator")
 			return
@@ -834,6 +851,10 @@ func (s *Server) handleCreateAPIKey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	scopes := auth.SanitizeAPIScopes(req.Scopes, u.Role == models.RoleAdmin)
+	if len(scopes) == 0 {
+		writeError(w, http.StatusBadRequest, "no permitted API key scopes")
+		return
+	}
 	raw, prefix, hash, err := auth.GenerateAPIKey()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
