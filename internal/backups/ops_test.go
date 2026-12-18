@@ -180,9 +180,39 @@ func TestTerrariaSaveCompleteIgnoresSavingPrefix(t *testing.T) {
 			t.Fatalf("line %q is the start of a save", line)
 		}
 	}
-	for _, line := range []string{"Validating world save", "Validating world save: 100%", "World saved."} {
+	for _, line := range []string{"Validating world save", "Validating world save: 100%", "World saved.", "Saving world data: 100%\rValidating world save: 5%"} {
 		if !terrariaSaveComplete(line) {
 			t.Fatalf("line %q should count as a finished save", line)
+		}
+	}
+	for _, line := range []string{"<Steve> World saved.", "<Steve> Validating world save", "* Steve World saved"} {
+		if terrariaSaveComplete(line) {
+			t.Fatalf("chat line %q must not count as a finished save", line)
+		}
+	}
+}
+
+func TestMinecraftJavaSaveAckIgnoresChat(t *testing.T) {
+	for _, line := range []string{
+		"Saved the game",
+		"[12:00:00] [Server thread/INFO]: Saved the game",
+		"[12:00:00 INFO]: Saved the game",
+		"\x1b[0m[12:00:00 INFO]: Saved the game\x1b[0m",
+	} {
+		if !minecraftJavaSaveComplete(line) {
+			t.Fatalf("server line %q should acknowledge the save", line)
+		}
+	}
+	for _, line := range []string{
+		"[12:00:00] [Server thread/INFO]: <Steve> Saved the game",
+		"[12:00:00 INFO]: [Not Secure] <Steve> Saved the game",
+		"[12:00:00] [Server thread/INFO]: <Steve> ]: Saved the game",
+		"[12:00:00] [Server thread/INFO]: [Steve] Saved the game",
+		"[12:00:00] [Server thread/INFO]: * Steve Saved the game",
+		"[12:00:00] [Server thread/INFO]: Saving the game (this may take a moment!)",
+	} {
+		if minecraftJavaSaveComplete(line) {
+			t.Fatalf("line %q must not acknowledge the save", line)
 		}
 	}
 }
@@ -878,5 +908,54 @@ func TestRestoreAbortsWhileNamedContainerRuns(t *testing.T) {
 	info, err := eng.InspectContainer(context.Background(), "outpost-"+srv.ID)
 	if err != nil || info == nil || !info.Running {
 		t.Fatalf("named container should still be running: %+v %v", info, err)
+	}
+}
+
+// The S3 upload runs after the server lock is released, and the backup
+// cannot be deleted until the upload has finished.
+func TestS3UploadRunsWithoutServerLock(t *testing.T) {
+	_, database, srv, rt, mgr := newScriptedStack(t, "terraria", "offline")
+	var once sync.Once
+	s3Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut {
+			once.Do(func() {
+				rt.mu.Lock()
+				locked := rt.locked
+				rt.mu.Unlock()
+				if locked {
+					t.Error("S3 upload ran with the server lock held")
+				}
+				list, err := database.ListBackups(srv.ID)
+				if err != nil || len(list) != 1 {
+					t.Errorf("backup rows during upload: %+v %v", list, err)
+					return
+				}
+				if err := mgr.Delete(context.Background(), srv.ID, list[0].ID); !errors.Is(err, ErrBackupPublishing) {
+					t.Errorf("delete during upload = %v, want ErrBackupPublishing", err)
+				}
+			})
+			_, _ = io.Copy(io.Discard, r.Body)
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer s3Srv.Close()
+	if err := SaveS3Config(database, models.BackupStorageConfig{
+		Enabled: true, Endpoint: s3Srv.URL, Region: "auto", Bucket: "mybucket",
+		AccessKey: "AKIA", SecretKey: "secret", KeepLocal: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	b, err := mgr.Create(context.Background(), srv, "upload", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b.Status != "ready" || b.Storage != "both" {
+		t.Fatalf("backup after upload = %+v", b)
+	}
+	if mgr.isPublishing(b.ID) {
+		t.Fatal("backup still marked as uploading after Create returned")
+	}
+	if err := mgr.Delete(context.Background(), srv.ID, b.ID); err != nil {
+		t.Fatalf("delete after upload: %v", err)
 	}
 }

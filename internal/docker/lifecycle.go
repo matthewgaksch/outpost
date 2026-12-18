@@ -101,10 +101,27 @@ func (m *Manager) Stop(ctx context.Context, srv *models.Server) error {
 	})
 }
 
+// Kill force-stops the server. It is the escape hatch for a stuck server, so
+// it does not wait behind a long operation (a backup, update, restore or
+// scheduled action) holding the server lock: when the lock is busy it kills
+// the container directly, and the busy operation sees the container exit.
 func (m *Manager) Kill(ctx context.Context, srv *models.Server) error {
-	return m.WithServerLock(srv.ID, func() error {
+	op := m.opFor(srv.ID)
+	if op.mu.TryLock() {
+		defer op.mu.Unlock()
+		if op.deleted {
+			return ErrServerDeleted
+		}
 		return m.KillLocked(ctx, srv)
-	})
+	}
+	m.mu.RLock()
+	_, known := m.runtimes[srv.ID]
+	m.mu.RUnlock()
+	if !known && srv.ContainerID == "" {
+		// Deleted, or never started by this panel: nothing to kill.
+		return nil
+	}
+	return m.KillLocked(ctx, srv)
 }
 
 func (m *Manager) Restart(ctx context.Context, srv *models.Server) error {

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/matthewgaksch/outpost/internal/config"
@@ -16,6 +17,7 @@ import (
 
 var ErrBackupLocked = errors.New("backup is locked and cannot be deleted")
 var ErrBackupNotReady = errors.New("backup is not ready for download")
+var ErrBackupPublishing = errors.New("backup is still being uploaded; try again when it finishes")
 
 // gameRuntime is the Docker control surface backups need. *docker.Manager implements it.
 type gameRuntime interface {
@@ -36,14 +38,39 @@ type Manager struct {
 	cfg     *config.Config
 	db      *db.DB
 	runtime gameRuntime
+
+	// publishing holds backups whose archive is finished but which are still
+	// being uploaded without the server lock. They cannot be deleted yet.
+	publishMu  sync.Mutex
+	publishing map[string]bool
 }
 
 func NewManager(cfg *config.Config, database *db.DB, runtime gameRuntime) *Manager {
 	return &Manager{
-		cfg:     cfg,
-		db:      database,
-		runtime: runtime,
+		cfg:        cfg,
+		db:         database,
+		runtime:    runtime,
+		publishing: make(map[string]bool),
 	}
+}
+
+func (m *Manager) setPublishing(id string, on bool) {
+	m.publishMu.Lock()
+	defer m.publishMu.Unlock()
+	if m.publishing == nil {
+		m.publishing = make(map[string]bool)
+	}
+	if on {
+		m.publishing[id] = true
+	} else {
+		delete(m.publishing, id)
+	}
+}
+
+func (m *Manager) isPublishing(id string) bool {
+	m.publishMu.Lock()
+	defer m.publishMu.Unlock()
+	return m.publishing[id]
 }
 
 func (m *Manager) loadS3() models.BackupStorageConfig {

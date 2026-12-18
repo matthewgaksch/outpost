@@ -14,6 +14,7 @@ import (
 	"github.com/matthewgaksch/outpost/internal/backups"
 	"github.com/matthewgaksch/outpost/internal/db"
 	"github.com/matthewgaksch/outpost/internal/models"
+	"github.com/matthewgaksch/outpost/internal/scheduler"
 )
 
 // --- Backups ---
@@ -142,7 +143,7 @@ func (s *Server) handleDeleteBackup(w http.ResponseWriter, r *http.Request) {
 	}
 	bid := r.PathValue("bid")
 	if err := s.backups.Delete(r.Context(), srv.ID, bid); err != nil {
-		if errors.Is(err, backups.ErrBackupLocked) {
+		if errors.Is(err, backups.ErrBackupLocked) || errors.Is(err, backups.ErrBackupPublishing) {
 			writeError(w, http.StatusConflict, err.Error())
 		} else if errors.Is(err, db.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "backup not found")
@@ -313,6 +314,10 @@ func (s *Server) handleRunSchedule(w http.ResponseWriter, r *http.Request) {
 		runCtx = s.runtime.DetachedContext()
 	}
 	run, err := s.scheduler.RunNow(runCtx, sid)
+	if errors.Is(err, scheduler.ErrScheduleRunning) {
+		writeError(w, http.StatusConflict, err.Error())
+		return
+	}
 	if err != nil && run == nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return

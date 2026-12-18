@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -169,5 +170,89 @@ func TestScheduleRunRejectsActionTheOwnerCannotPermit(t *testing.T) {
 	}
 	if len(bks) != 0 {
 		t.Fatalf("later backup action ran after a rejected action, got %d backups", len(bks))
+	}
+}
+
+// A delay step must not hold the server operation lock: power actions,
+// backups and deletion stay available while a schedule counts down, and
+// removing the schedule cancels the waiting run.
+func TestScheduleDelayDoesNotHoldServerLock(t *testing.T) {
+	cfg := &config.Config{DataDir: t.TempDir()}
+	cfg.HostDataDir = cfg.DataDir
+	database, err := db.Open(cfg.DataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	if err := database.CreateUser(&models.User{ID: "admin", Username: "admin", Email: "admin@example.test", Role: models.RoleAdmin}); err != nil {
+		t.Fatal(err)
+	}
+	srv := &models.Server{
+		ID: "server", ShortID: "test1234", OwnerID: "admin", Name: "SMP",
+		Game: "minecraft-java", Variant: "paper", Version: "1.21.4", Status: "offline",
+	}
+	if err := database.CreateServer(srv); err != nil {
+		t.Fatal(err)
+	}
+	sched := &models.Schedule{
+		ID: "delayed", ServerID: srv.ID, Name: "Delayed stop", CronExpr: "0 4 * * *", Enabled: true,
+		Actions: []models.ScheduleAction{{Type: "stop", DelaySeconds: 3600}},
+	}
+	if err := database.CreateSchedule(sched); err != nil {
+		t.Fatal(err)
+	}
+	runtime := docker.NewManager(cfg, database, docker.NewMockEngine(), games.NewRegistry())
+	svc := NewService(database, runtime, nil, nil)
+
+	type result struct {
+		run *models.ScheduleRun
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		run, err := svc.RunNow(context.Background(), sched.ID)
+		done <- result{run, err}
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		svc.mu.Lock()
+		_, busy := svc.running[sched.ID]
+		svc.mu.Unlock()
+		if busy {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("run never started")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	locked := make(chan error, 1)
+	go func() { locked <- runtime.WithServerLock(srv.ID, func() error { return nil }) }()
+	select {
+	case err := <-locked:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("the server lock was held while the schedule waited on a delay")
+	}
+
+	if _, err := svc.RunNow(context.Background(), sched.ID); !errors.Is(err, ErrScheduleRunning) {
+		t.Fatalf("second run of a busy schedule = %v, want ErrScheduleRunning", err)
+	}
+
+	svc.RemoveSchedule(sched.ID)
+	select {
+	case res := <-done:
+		if !errors.Is(res.err, context.Canceled) || res.run == nil || res.run.Status != "failed" {
+			t.Fatalf("cancelled run = %+v, err %v", res.run, res.err)
+		}
+		if !strings.Contains(res.run.Output, "cancelled") {
+			t.Fatalf("run output should record the cancel, got %q", res.run.Output)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("removing the schedule did not cancel the waiting run")
 	}
 }

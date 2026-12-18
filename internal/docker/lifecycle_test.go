@@ -4,6 +4,7 @@ import (
 	"context"
 	"net"
 	"testing"
+	"time"
 
 	"github.com/matthewgaksch/outpost/internal/games"
 	"github.com/matthewgaksch/outpost/internal/models"
@@ -150,5 +151,66 @@ func TestResumeSaveKeepsLatchUntilWriteSucceeds(t *testing.T) {
 	}
 	if err := mgr.ResumeSave("srv"); err != nil {
 		t.Fatalf("empty latch should be a no-op, got %v", err)
+	}
+}
+
+// Kill must not wait behind a long operation that holds the server lock.
+func TestKillDoesNotWaitForServerLock(t *testing.T) {
+	mgr, database, eng := newTestManager(t)
+	if err := database.CreateUser(&models.User{
+		ID: "u1", Username: "admin", Email: "a@example.test", PasswordHash: "x", Role: models.RoleAdmin,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	srv := &models.Server{
+		ID: "srv-kill", ShortID: "shortkil", Name: "World", Game: "terraria", Variant: "vanilla",
+		Version: "1.4.5.8", Port: 7777, Protocol: "tcp", MemoryMB: 1024, CPULimit: 1, OwnerID: "u1",
+	}
+	if err := database.CreateServer(srv); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	cid, err := eng.CreateContainer(ctx, containerName(srv.ID), srv.ID, games.ContainerSpec{Port: 7777})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.StartContainer(ctx, cid); err != nil {
+		t.Fatal(err)
+	}
+	rt := mgr.getOrCreateRuntime(srv)
+	rt.mu.Lock()
+	rt.containerID = cid
+	rt.mu.Unlock()
+	srv.ContainerID = cid
+	mgr.updateStatus(srv, rt, "running")
+
+	holding := make(chan struct{})
+	release := make(chan struct{})
+	go func() {
+		_ = mgr.WithServerLock(srv.ID, func() error {
+			close(holding)
+			<-release
+			return nil
+		})
+	}()
+	<-holding
+	defer close(release)
+
+	killed := make(chan error, 1)
+	go func() { killed <- mgr.Kill(ctx, srv) }()
+	select {
+	case err := <-killed:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Kill waited for the server lock")
+	}
+	info, err := eng.InspectContainer(ctx, cid)
+	if err != nil || info == nil || info.Running {
+		t.Fatalf("container should be stopped after Kill: %+v %v", info, err)
+	}
+	if got := mgr.GetStatus(srv.ID); got != "offline" {
+		t.Fatalf("status after Kill = %q, want offline", got)
 	}
 }

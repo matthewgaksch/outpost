@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -31,7 +32,13 @@ type Service struct {
 
 	mu      sync.Mutex
 	entries map[string]cron.EntryID
+	// running holds the cancel function of each schedule's in-flight run.
+	running map[string]context.CancelFunc
 }
+
+// ErrScheduleRunning is returned when a run is requested while the same
+// schedule is still running.
+var ErrScheduleRunning = errors.New("this schedule is already running")
 
 const (
 	maxScheduleDelay = 86400
@@ -55,6 +62,7 @@ func NewService(database *db.DB, runtime *docker.Manager, bm *backups.Manager, u
 		workCtx:    ctx,
 		workCancel: cancel,
 		entries:    make(map[string]cron.EntryID),
+		running:    make(map[string]context.CancelFunc),
 	}
 }
 
@@ -127,6 +135,7 @@ func (s *Service) SyncSchedule(sched *models.Schedule) error {
 		delete(s.entries, sched.ID)
 	}
 	if !sched.Enabled {
+		s.cancelRunLocked(sched.ID)
 		return nil
 	}
 	parsed, err := s.parser.Parse(sched.CronExpr)
@@ -143,6 +152,8 @@ func (s *Service) SyncSchedule(sched *models.Schedule) error {
 	return nil
 }
 
+// RemoveSchedule unregisters a schedule and cancels its in-flight run, so a
+// run waiting on a delay never acts after the schedule or server is deleted.
 func (s *Service) RemoveSchedule(scheduleID string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -150,33 +161,75 @@ func (s *Service) RemoveSchedule(scheduleID string) {
 		s.cron.Remove(oldID)
 		delete(s.entries, scheduleID)
 	}
+	s.cancelRunLocked(scheduleID)
 }
 
+// cancelRunLocked cancels the schedule's in-flight run. The caller holds s.mu.
+func (s *Service) cancelRunLocked(scheduleID string) {
+	if cancel, ok := s.running[scheduleID]; ok {
+		cancel()
+	}
+}
+
+// claimRun registers a run of the schedule and returns its context, or
+// ErrScheduleRunning if one is already in flight.
+func (s *Service) claimRun(scheduleID string) (context.Context, func(), error) {
+	parent := s.workCtx
+	if parent == nil {
+		parent = context.Background()
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, busy := s.running[scheduleID]; busy {
+		return nil, nil, ErrScheduleRunning
+	}
+	ctx, cancel := context.WithCancel(parent)
+	s.running[scheduleID] = cancel
+	release := func() {
+		s.mu.Lock()
+		delete(s.running, scheduleID)
+		s.mu.Unlock()
+		cancel()
+	}
+	return ctx, release, nil
+}
+
+// RunNow runs the schedule's actions in order. Delays are waited out without
+// holding the server operation lock, so power actions, backups and server
+// deletion are not blocked while a schedule counts down. Each action takes
+// the lock only while it runs.
 func (s *Service) RunNow(ctx context.Context, scheduleID string) (*models.ScheduleRun, error) {
 	_ = ctx
 	sched, err := s.db.GetSchedule(scheduleID)
 	if err != nil {
 		return nil, err
 	}
-	work := s.workCtx
-	if work == nil {
-		work = context.Background()
+	work, release, err := s.claimRun(sched.ID)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	return s.runBody(work, sched)
+}
+
+// withServer runs fn with the server operation lock held and a fresh copy of
+// the server, so an action never works from settings read before a delay.
+func (s *Service) withServer(serverID string, fn func(srv *models.Server) error) error {
+	run := func() error {
+		srv, err := s.db.GetServer(serverID)
+		if err != nil {
+			return err
+		}
+		return fn(srv)
 	}
 	if s.runtime == nil {
-		return s.runBody(work, sched)
+		return run()
 	}
-	var run *models.ScheduleRun
-	err = s.runtime.WithServerLock(sched.ServerID, func() error {
-		var e error
-		run, e = s.runBody(work, sched)
-		return e
-	})
-	return run, err
+	return s.runtime.WithServerLock(serverID, run)
 }
 
 func (s *Service) runBody(ctx context.Context, sched *models.Schedule) (*models.ScheduleRun, error) {
-	srv, err := s.db.GetServer(sched.ServerID)
-	if err != nil {
+	if _, err := s.db.GetServer(sched.ServerID); err != nil {
 		return nil, err
 	}
 
@@ -198,82 +251,27 @@ func (s *Service) runBody(ctx context.Context, sched *models.Schedule) (*models.
 			break
 		}
 		if act.DelaySeconds > 0 {
+			// Wait without the server lock held.
+			timer := time.NewTimer(time.Duration(act.DelaySeconds) * time.Second)
 			select {
-			case <-time.After(time.Duration(act.DelaySeconds) * time.Second):
+			case <-timer.C:
 			case <-ctx.Done():
+				timer.Stop()
 				runErr = ctx.Err()
-				break
+				logs = append(logs, fmt.Sprintf("[%d] %s cancelled: the schedule was disabled or deleted, or the panel is shutting down", idx+1, act.Type))
 			}
 		}
 		if runErr != nil {
 			break
 		}
-		if err := s.permitScheduleAction(srv, act); err != nil {
-			logs = append(logs, fmt.Sprintf("[%d] %s error: %v", idx+1, act.Type, err))
+		if err := ctx.Err(); err != nil {
 			runErr = err
 			break
 		}
-
-		var err error
-		switch act.Type {
-		case "command":
-			if s.runtime != nil {
-				err = s.runtime.SendCommand(srv.ID, act.Payload)
-				if err == nil {
-					logs = append(logs, fmt.Sprintf("[%d] command %q sent", idx+1, act.Payload))
-				}
-			}
-		case "backup":
-			if s.backups != nil {
-				bName := fmt.Sprintf("%s (%s)", sched.Name, time.Now().UTC().Format("2006-01-02 15:04"))
-				if s.runtime != nil {
-					_, err = s.backups.CreateUnderLock(ctx, srv, bName, "Scheduled backup")
-				} else {
-					_, err = s.backups.Create(ctx, srv, bName, "Scheduled backup")
-				}
-				if err == nil {
-					logs = append(logs, fmt.Sprintf("[%d] backup %q created", idx+1, bName))
-				}
-			}
-		case "restart":
-			if s.runtime != nil {
-				err = s.runtime.RestartLocked(ctx, srv)
-				if err == nil {
-					logs = append(logs, fmt.Sprintf("[%d] server restarted", idx+1))
-				}
-			}
-		case "start":
-			if s.runtime != nil {
-				err = s.runtime.StartLocked(ctx, srv)
-				if err == nil {
-					logs = append(logs, fmt.Sprintf("[%d] server started", idx+1))
-				}
-			}
-		case "stop":
-			if s.runtime != nil {
-				err = s.runtime.StopLocked(ctx, srv)
-				if err == nil {
-					logs = append(logs, fmt.Sprintf("[%d] server stopped", idx+1))
-				}
-			}
-		case "update":
-			if s.updater != nil {
-				_, avail, cerr := s.updater.CheckServer(ctx, srv)
-				if cerr != nil {
-					err = cerr
-				} else if avail {
-					err = s.updater.ApplyUpdateUnderLock(ctx, srv)
-					if err == nil {
-						logs = append(logs, fmt.Sprintf("[%d] update applied", idx+1))
-					}
-				} else {
-					logs = append(logs, fmt.Sprintf("[%d] already up to date", idx+1))
-				}
-			}
-		default:
-			err = fmt.Errorf("unknown action type %q", act.Type)
+		msg, err := s.runAction(s.actionContext(), sched, act)
+		if err == nil && msg != "" {
+			logs = append(logs, fmt.Sprintf("[%d] %s", idx+1, msg))
 		}
-
 		if err != nil {
 			logs = append(logs, fmt.Sprintf("[%d] %s error: %v", idx+1, act.Type, err))
 			runErr = err
@@ -303,6 +301,95 @@ func (s *Service) runBody(ctx context.Context, sched *models.Schedule) (*models.
 }
 
 // permitScheduleAction rejects a cron action the server owner can no longer run.
+// actionContext is the context an action runs with. Cancelling a run (by
+// disabling or deleting its schedule) stops it between actions and during
+// delays, but never interrupts an update or backup halfway; only panel
+// shutdown does, as before.
+func (s *Service) actionContext() context.Context {
+	if s.workCtx != nil {
+		return s.workCtx
+	}
+	return context.Background()
+}
+
+// runAction performs one action and returns its log message.
+func (s *Service) runAction(ctx context.Context, sched *models.Schedule, act models.ScheduleAction) (string, error) {
+	if act.Type == "backup" {
+		// Backups take the server lock themselves and release it before any
+		// remote upload. Check permission first, without the lock.
+		srv, err := s.db.GetServer(sched.ServerID)
+		if err != nil {
+			return "", err
+		}
+		if err := s.permitScheduleAction(srv, act); err != nil {
+			return "", err
+		}
+		if s.backups == nil {
+			return "", nil
+		}
+		bName := fmt.Sprintf("%s (%s)", sched.Name, time.Now().UTC().Format("2006-01-02 15:04"))
+		if _, err := s.backups.Create(ctx, srv, bName, "Scheduled backup"); err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("backup %q created", bName), nil
+	}
+	var msg string
+	err := s.withServer(sched.ServerID, func(srv *models.Server) error {
+		if err := s.permitScheduleAction(srv, act); err != nil {
+			return err
+		}
+		switch act.Type {
+		case "command":
+			if s.runtime != nil {
+				if err := s.runtime.SendCommand(srv.ID, act.Payload); err != nil {
+					return err
+				}
+				msg = fmt.Sprintf("command %q sent", act.Payload)
+			}
+		case "restart":
+			if s.runtime != nil {
+				if err := s.runtime.RestartLocked(ctx, srv); err != nil {
+					return err
+				}
+				msg = "server restarted"
+			}
+		case "start":
+			if s.runtime != nil {
+				if err := s.runtime.StartLocked(ctx, srv); err != nil {
+					return err
+				}
+				msg = "server started"
+			}
+		case "stop":
+			if s.runtime != nil {
+				if err := s.runtime.StopLocked(ctx, srv); err != nil {
+					return err
+				}
+				msg = "server stopped"
+			}
+		case "update":
+			if s.updater != nil {
+				_, avail, err := s.updater.CheckServer(ctx, srv)
+				if err != nil {
+					return err
+				}
+				if !avail {
+					msg = "already up to date"
+					return nil
+				}
+				if err := s.updater.ApplyUpdateUnderLock(ctx, srv); err != nil {
+					return err
+				}
+				msg = "update applied"
+			}
+		default:
+			return fmt.Errorf("unknown action type %q", act.Type)
+		}
+		return nil
+	})
+	return msg, err
+}
+
 func (s *Service) permitScheduleAction(srv *models.Server, act models.ScheduleAction) error {
 	perm, err := auth.ScheduleActionPermission(act.Type)
 	if err != nil {

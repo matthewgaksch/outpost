@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -39,20 +40,56 @@ func archiveFileMode(mode os.FileMode) os.FileMode {
 	return 0o644
 }
 
+var ansiEscape = regexp.MustCompile(`\x1b\[[0-9;?]*[A-Za-z]`)
+
+// consoleMessages returns the message text of a console line without its
+// logger prefix ("[12:00:00] [Server thread/INFO]: "), one entry per
+// carriage-return segment, so progress output written on one line is checked
+// piece by piece. Save acknowledgements must equal or start with this text:
+// a player's chat line carries "<name> " in front of whatever they typed, so
+// it can never pass for the server's own message.
+func consoleMessages(line string) []string {
+	line = ansiEscape.ReplaceAllString(line, "")
+	var out []string
+	for _, seg := range strings.Split(line, "\r") {
+		seg = strings.TrimSpace(seg)
+		if i := strings.Index(seg, "]: "); i >= 0 {
+			seg = strings.TrimSpace(seg[i+len("]: "):])
+		}
+		if seg != "" {
+			out = append(out, seg)
+		}
+	}
+	return out
+}
+
+// minecraftJavaSaveComplete reports the server's own "Saved the game" line
+// printed when save-all flush finishes.
+func minecraftJavaSaveComplete(line string) bool {
+	for _, msg := range consoleMessages(line) {
+		if msg == "Saved the game" {
+			return true
+		}
+	}
+	return false
+}
+
 // terrariaSaveComplete reports a finished Terraria save.
 // "Saving world data" is the start of the save and must not match.
 // Vanilla prints "Validating world save" after the world file is written.
 // TShock prints "World saved." when the save command returns.
 func terrariaSaveComplete(line string) bool {
-	if strings.Contains(line, "Validating world save") {
-		return true
-	}
-	if strings.Contains(line, "World saved") {
-		return true
+	for _, msg := range consoleMessages(line) {
+		if strings.HasPrefix(msg, "Validating world save") || strings.HasPrefix(msg, "World saved") {
+			return true
+		}
 	}
 	return false
 }
 
+// Create backs up the server. The world is archived with the server
+// operation lock held; the upload to remote storage runs after the lock is
+// released, so power actions are not blocked for the length of the upload.
 func (m *Manager) Create(ctx context.Context, srv *models.Server, name, notes string) (*models.Backup, error) {
 	if m.runtime == nil {
 		return m.createBody(ctx, srv, name, notes)
@@ -60,10 +97,18 @@ func (m *Manager) Create(ctx context.Context, srv *models.Server, name, notes st
 	var b *models.Backup
 	err := m.runtime.WithServerLock(srv.ID, func() error {
 		var e error
-		b, e = m.createBody(ctx, srv, name, notes)
+		b, e = m.archiveBody(ctx, srv, name, notes)
+		if e == nil {
+			m.setPublishing(b.ID, true)
+		}
 		return e
 	})
-	return b, err
+	if err != nil {
+		return nil, err
+	}
+	return m.publishBody(ctx, srv, b, func(prune func() error) error {
+		return m.runtime.WithServerLock(srv.ID, prune)
+	})
 }
 
 // CreateUnderLock creates a backup. The caller must already hold the server operation lock.
@@ -72,6 +117,17 @@ func (m *Manager) CreateUnderLock(ctx context.Context, srv *models.Server, name,
 }
 
 func (m *Manager) createBody(ctx context.Context, srv *models.Server, name, notes string) (*models.Backup, error) {
+	b, err := m.archiveBody(ctx, srv, name, notes)
+	if err != nil {
+		return nil, err
+	}
+	m.setPublishing(b.ID, true)
+	return m.publishBody(ctx, srv, b, func(prune func() error) error { return prune() })
+}
+
+// archiveBody writes the local archive and leaves the row in "creating".
+// publishBody then uploads it if remote storage is on and marks it ready.
+func (m *Manager) archiveBody(ctx context.Context, srv *models.Server, name, notes string) (*models.Backup, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -176,7 +232,20 @@ func (m *Manager) createBody(ctx context.Context, srv *models.Server, name, note
 	// Unfreeze only after the copy is finished, and before the row is marked ready.
 	resume()
 	if resumeErr != nil {
+		_ = os.Remove(archivePath)
 		return fail(fmt.Errorf("failed to resume autosave; autosave is still off: %w", resumeErr))
+	}
+	return b, nil
+}
+
+// publishBody uploads a finished archive when remote storage is on, marks the
+// backup ready and applies retention. withLock runs retention under the
+// server operation lock.
+func (m *Manager) publishBody(ctx context.Context, srv *models.Server, b *models.Backup, withLock func(func() error) error) (*models.Backup, error) {
+	defer m.setPublishing(b.ID, false)
+	archivePath, size, sum := b.FilePath, b.SizeBytes, b.SHA256
+	prune := func() error {
+		return withLock(func() error { return m.pruneExcessBackups(ctx, srv, b.ID) })
 	}
 
 	s3Cfg := m.loadS3()
@@ -184,7 +253,7 @@ func (m *Manager) createBody(ctx context.Context, srv *models.Server, name, note
 		if err := m.publishLocal(b, size, sum); err != nil {
 			return nil, err
 		}
-		if err := m.pruneExcessBackups(ctx, srv, b.ID); err != nil {
+		if err := prune(); err != nil {
 			return nil, err
 		}
 		return b, nil
@@ -192,18 +261,19 @@ func (m *Manager) createBody(ctx context.Context, srv *models.Server, name, note
 
 	cli, cerr := NewS3Client(s3Cfg)
 	if cerr != nil {
-		return m.readyLocalWithWarning(ctx, srv, b, size, sum, cerr)
+		return m.readyLocalWithWarning(prune, b, size, sum, cerr)
 	}
 	remoteKey := BuildRemoteKey(s3Cfg.Prefix, srv.ID, b.ID)
 	af, oerr := os.Open(archivePath)
 	if oerr != nil {
-		return fail(oerr)
+		_ = m.db.UpdateBackupResult(b.ID, "failed", 0, "")
+		return nil, oerr
 	}
 	uerr := cli.PutObject(ctx, remoteKey, af, size, sum)
 	_ = af.Close()
 	if uerr != nil {
 		// Keep the local tar. A failed upload must not discard the only copy.
-		return m.readyLocalWithWarning(ctx, srv, b, size, sum, uerr)
+		return m.readyLocalWithWarning(prune, b, size, sum, uerr)
 	}
 
 	storage := "s3"
@@ -229,7 +299,7 @@ func (m *Manager) createBody(ctx context.Context, srv *models.Server, name, note
 	b.SHA256 = sum
 	if !s3Cfg.KeepLocal {
 		if err := removeLocalArchive(archivePath); err != nil && !os.IsNotExist(err) {
-			perr := m.pruneExcessBackups(ctx, srv, b.ID)
+			perr := prune()
 			msg := fmt.Sprintf("backup %s is stored in s3 at %s; deleting the local archive failed: %v", b.ID, remoteKey, err)
 			if perr != nil {
 				return b, fmt.Errorf("%s; pruning old backups: %w", msg, perr)
@@ -237,7 +307,7 @@ func (m *Manager) createBody(ctx context.Context, srv *models.Server, name, note
 			return b, errors.New(msg)
 		}
 	}
-	if err := m.pruneExcessBackups(ctx, srv, b.ID); err != nil {
+	if err := prune(); err != nil {
 		return nil, err
 	}
 	return b, nil
@@ -258,12 +328,12 @@ func (m *Manager) publishLocal(b *models.Backup, size int64, sum string) error {
 
 // readyLocalWithWarning marks the finished local archive ready and returns it with err.
 // Callers surface err without hiding the usable backup.
-func (m *Manager) readyLocalWithWarning(ctx context.Context, srv *models.Server, b *models.Backup, size int64, sum string, warn error) (*models.Backup, error) {
+func (m *Manager) readyLocalWithWarning(prune func() error, b *models.Backup, size int64, sum string, warn error) (*models.Backup, error) {
 	b.Storage = "local"
 	if err := m.publishLocal(b, size, sum); err != nil {
 		return nil, err
 	}
-	if err := m.pruneExcessBackups(ctx, srv, b.ID); err != nil {
+	if err := prune(); err != nil {
 		return b, fmt.Errorf("%v; pruning old backups: %w", warn, err)
 	}
 	return b, warn
@@ -281,7 +351,7 @@ func (m *Manager) flushWorld(ctx context.Context, srv *models.Server) error {
 		if err := m.runtime.SendCommand(srv.ID, "save-all flush"); err != nil {
 			return fmt.Errorf("save-all flush failed: %w", err)
 		}
-		if err := m.runtime.WaitForConsoleSince(ctx, srv.ID, mark, "Saved the game", 30*time.Second); err != nil {
+		if err := m.runtime.WaitForConsoleMatch(ctx, srv.ID, mark, minecraftJavaSaveComplete, 30*time.Second); err != nil {
 			return fmt.Errorf("minecraft did not acknowledge the save: %w", err)
 		}
 	case "minecraft-bedrock":
@@ -543,6 +613,9 @@ func (m *Manager) deleteBody(ctx context.Context, serverID, backupID string) err
 	}
 	if b.Locked {
 		return ErrBackupLocked
+	}
+	if m.isPublishing(b.ID) {
+		return ErrBackupPublishing
 	}
 	var s3Cfg models.BackupStorageConfig
 	var s3Err error
