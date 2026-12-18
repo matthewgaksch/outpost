@@ -2,6 +2,12 @@
 
 ## 1.0.0-rc.2
 
+- Outpost serves the Model Context Protocol at `/api/mcp`. Agents connect
+  with a scoped API key and get tools for servers, settings, the console,
+  files, backups, schedules and administration, with the same permission
+  checks and audit log as the panel. See docs/mcp.md.
+- API keys can no longer change a user's password or role or create an
+  administrator. These need a signed-in session.
 - Native Linux installs and self-updates use amd64 and arm64 binaries
   with SHA-256 checksums from the latest GitHub release.
 - The Homebrew cask installs and updates the Docker panel on macOS and Linux.

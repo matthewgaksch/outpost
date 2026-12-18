@@ -1157,6 +1157,11 @@ export function SettingsPage({
         {createdToken ? (
           <div className="space-y-4">
             <p className="text-xs text-neutral-300">Copy this key now. It will not be shown again.</p>
+            <p className="text-xs text-neutral-500">
+              To connect an AI agent over MCP, point it at{' '}
+              <span className="font-mono text-neutral-300">{`${window.location.origin}/api/mcp`}</span> and send this key as a
+              bearer token.
+            </p>
             <div className="flex items-center gap-2 bg-[#111113] border border-white/[0.08] rounded-xl px-3 py-2.5 font-mono text-xs text-white">
               <span className="truncate flex-1 select-all">{createdToken}</span>
               <button

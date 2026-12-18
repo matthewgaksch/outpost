@@ -457,6 +457,10 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 	if req.Role != models.RoleAdmin && req.Role != models.RoleUser {
 		req.Role = models.RoleUser
 	}
+	if req.Role == models.RoleAdmin && isAPIKeyRequest(r) {
+		writeError(w, http.StatusForbidden, "creating an administrator requires a signed-in session, not an API key")
+		return
+	}
 	hash, err := auth.HashPassword(req.Password)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -497,6 +501,12 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON")
+		return
+	}
+	// A leaked API key must not be able to take over accounts: password and
+	// role changes need a signed-in session, like the user's own password page.
+	if isAPIKeyRequest(r) && (req.Password != "" || ((req.Role == models.RoleAdmin || req.Role == models.RoleUser) && req.Role != u.Role)) {
+		writeError(w, http.StatusForbidden, "changing a password or role requires a signed-in session, not an API key")
 		return
 	}
 	if strings.TrimSpace(req.Username) != "" {

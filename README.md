@@ -21,6 +21,7 @@ The [website and documentation](https://outpost.gaksch.net) are maintained separ
 - Cron scheduler with multi-step action sequences and execution history.
 - Two-factor authentication (TOTP + recovery codes), scoped API keys (`read`/`write`/`admin`), per-server user permissions, and activity/audit logs.
 - Automatic upstream build checks, software/version switching, and one-click server reinstall.
+- Built-in [MCP server](docs/mcp.md) at `/api/mcp`, so AI agents can manage servers and settings with a scoped API key.
 
 ## Install
 

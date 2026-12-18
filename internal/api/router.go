@@ -268,6 +268,9 @@ func (s *Server) registerRoutes() {
 	// WebSocket
 	s.mux.HandleFunc("GET /ws/servers/{id}", s.requireAuth(s.handleServerWS))
 
+	// Model Context Protocol for agents (bearer API keys only; see mcp.go)
+	s.mux.HandleFunc("/api/mcp", s.handleMCP)
+
 	// SPA static handler
 	s.mux.Handle("/", s.handleSPA())
 }
@@ -405,6 +408,12 @@ func (s *Server) requireAdmin(next http.HandlerFunc) http.HandlerFunc {
 		}
 		next(w, r)
 	})
+}
+
+// isAPIKeyRequest reports whether the request was authenticated with an API key.
+func isAPIKeyRequest(r *http.Request) bool {
+	_, ok := apiScopesFromCtx(r.Context())
+	return ok
 }
 
 func (s *Server) requireInteractiveAuth(next http.HandlerFunc) http.HandlerFunc {
