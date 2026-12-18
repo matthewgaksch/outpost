@@ -40,6 +40,8 @@ type Service struct {
 // schedule is still running.
 var ErrScheduleRunning = errors.New("this schedule is already running")
 
+var errCommandOffline = errors.New("command skipped because the server is offline")
+
 const (
 	maxScheduleDelay = 86400
 	catchUpGrace     = 24 * time.Hour
@@ -252,6 +254,7 @@ func (s *Service) runBody(ctx context.Context, sched *models.Schedule) (*models.
 		return nil, err
 	}
 
+	var skipped int
 	var logs []string
 	var runErr error
 
@@ -279,6 +282,11 @@ func (s *Service) runBody(ctx context.Context, sched *models.Schedule) (*models.
 			break
 		}
 		msg, err := s.runAction(ctx, sched, act)
+		if errors.Is(err, errCommandOffline) {
+			skipped++
+			logs = append(logs, fmt.Sprintf("[%d] %s", idx+1, err))
+			continue
+		}
 		if err == nil && msg != "" {
 			logs = append(logs, fmt.Sprintf("[%d] %s", idx+1, msg))
 		}
@@ -292,6 +300,8 @@ func (s *Service) runBody(ctx context.Context, sched *models.Schedule) (*models.
 	status := "success"
 	if runErr != nil {
 		status = "failed"
+	} else if skipped > 0 && skipped == len(sched.Actions) {
+		status = "skipped"
 	}
 	output := strings.Join(logs, "\n")
 	_ = s.db.FinishScheduleRun(run.ID, status, output)
@@ -367,6 +377,14 @@ func (s *Service) runAction(runCtx context.Context, sched *models.Schedule, act 
 		switch act.Type {
 		case "command":
 			if s.runtime != nil {
+				// Check under the operation lock, after delays and earlier power actions.
+				running, err := s.runtime.ContainerRunning(ctx, srv)
+				if err != nil {
+					return fmt.Errorf("inspect container before command: %w", err)
+				}
+				if !running {
+					return errCommandOffline
+				}
 				if err := s.runtime.SendCommand(srv.ID, act.Payload); err != nil {
 					return err
 				}

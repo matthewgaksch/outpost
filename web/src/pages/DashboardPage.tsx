@@ -166,6 +166,13 @@ export function DashboardPage({
                     )}
                   </div>
 
+                  {srv.has_ready_backup === false && (
+                    <div className="flex items-center gap-2 text-xs font-medium text-amber-300">
+                      <AlertTriangle className="w-4 h-4 shrink-0" aria-hidden="true" />
+                      No successful backups available
+                    </div>
+                  )}
+
                   <button
                     type="button"
                     onClick={(e) => copyAddr(e, srv)}

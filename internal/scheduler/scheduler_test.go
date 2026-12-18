@@ -351,3 +351,57 @@ func testDisableQueuedAction(t *testing.T, action string, remove bool) {
 		t.Error("old run assigned a next run to disabled schedule")
 	}
 }
+
+func TestOfflineCommandSchedule(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &config.Config{DataDir: dir, HostDataDir: dir}
+	database, err := db.OpenPath(filepath.Join(dir, "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	if err := database.CreateUser(&models.User{ID: "owner", Username: "owner", Role: models.RoleAdmin}); err != nil {
+		t.Fatal(err)
+	}
+	srv := &models.Server{ID: "srv", ShortID: "12345678", OwnerID: "owner", Game: "minecraft-java", Status: "offline"}
+	if err := database.CreateServer(srv); err != nil {
+		t.Fatal(err)
+	}
+	engine := docker.NewMockEngine()
+	rt := docker.NewManager(cfg, database, engine, games.NewRegistry())
+	defer rt.Shutdown()
+	svc := NewService(database, rt, backups.NewManager(cfg, database, rt), nil)
+	cmd := models.ScheduleAction{Type: "command", Payload: "say hello"}
+	for _, tc := range []struct {
+		id, status string
+		actions    []models.ScheduleAction
+	}{
+		{"offline", "skipped", []models.ScheduleAction{cmd}},
+		{"mixed", "success", []models.ScheduleAction{cmd, {Type: "backup"}}},
+		{"detached", "failed", []models.ScheduleAction{cmd}},
+	} {
+		t.Run(tc.id, func(t *testing.T) {
+			if tc.id == "detached" {
+				engine.Containers["outpost-srv"] = &docker.MockContainer{ID: "outpost-srv", Running: true}
+			}
+			sched := &models.Schedule{ID: tc.id, ServerID: srv.ID, CronExpr: "*/2 * * * *", Enabled: true, Actions: tc.actions}
+			if err := database.CreateSchedule(sched); err != nil {
+				t.Fatal(err)
+			}
+			run, err := svc.RunNow(context.Background(), sched.ID)
+			if (err != nil) != (tc.status == "failed") || run == nil || run.Status != tc.status {
+				t.Fatalf("run=%+v err=%v", run, err)
+			}
+			history, err := database.ListScheduleRuns(sched.ID, 1)
+			if err != nil || len(history) != 1 || history[0].Status != tc.status {
+				t.Fatalf("history=%+v err=%v", history, err)
+			}
+			if tc.id != "detached" && !strings.Contains(run.Output, "offline") {
+				t.Fatal(run.Output)
+			}
+			if tc.id == "mixed" && !strings.Contains(run.Output, "created") {
+				t.Fatal(run.Output)
+			}
+		})
+	}
+}

@@ -154,7 +154,7 @@ type Schedule struct {
 type ScheduleRun struct {
 	ID         string     `json:"id"`
 	ScheduleID string     `json:"schedule_id"`
-	Status     string     `json:"status"` // success | failed
+	Status     string     `json:"status"` // running | success | skipped | failed
 	Output     string     `json:"output"`
 	StartedAt  time.Time  `json:"started_at"`
 	FinishedAt *time.Time `json:"finished_at,omitempty"`

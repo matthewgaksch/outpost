@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -26,6 +27,7 @@ import (
 const proxyLoopbackError = "a Velocity proxy is the public entry point for players and cannot be bound to 127.0.0.1; bind its backend servers instead"
 
 type ServerView struct {
+	HasReadyBackup *bool `json:"has_ready_backup,omitempty"`
 	models.Server
 	ProxyName string `json:"proxy_name,omitempty"`
 	// RestartReason is set when a configuration change only takes effect
@@ -132,6 +134,10 @@ func (s *Server) handleListServers(w http.ResponseWriter, r *http.Request) {
 	for _, srv := range list {
 		proxyNames[srv.ID] = srv.Name
 	}
+	ready, coverageErr := s.db.ServersWithReadyBackups()
+	if coverageErr != nil {
+		log.Printf("dashboard backup coverage: %v", coverageErr)
+	}
 	views := make([]ServerView, 0, len(list))
 	for _, srv := range list {
 		proxyName := ""
@@ -143,7 +149,12 @@ func (s *Server) handleListServers(w http.ResponseWriter, r *http.Request) {
 				proxyNames[srv.ProxyID] = proxyName
 			}
 		}
-		views = append(views, s.toServerViewWithProxyName(u, srv, proxyName))
+		view := s.toServerViewWithProxyName(u, srv, proxyName)
+		if coverageErr == nil && slices.Contains(view.Permissions, auth.PermBackups) {
+			hasBackup := ready[srv.ID]
+			view.HasReadyBackup = &hasBackup
+		}
+		views = append(views, view)
 	}
 	writeJSON(w, http.StatusOK, views)
 }

@@ -1046,3 +1046,72 @@ func TestBedrockSaveMessages(t *testing.T) {
 		})
 	}
 }
+
+func TestOnlineVelocityBackup(t *testing.T) {
+	cfg, _, srv, rt, mgr := newScriptedStack(t, "velocity", "running")
+	dir := cfg.ServerDataDir(srv.ID)
+	for _, name := range []string{"velocity.toml", "forwarding.secret", "server.jar", "plugins/test/config.yml", "logs/latest.log"} {
+		path := filepath.Join(dir, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(name), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	b, err := mgr.Create(context.Background(), srv, "live", "scheduled")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b.Status != "ready" || b.SHA256 == "" || rt.stops != 0 || len(rt.commands) > 0 || !strings.Contains(b.Notes, "logs") {
+		t.Fatalf("unexpected live backup: %+v", b)
+	}
+	dest := t.TempDir()
+	if err := extractBackupArchive(b.FilePath, dest, maxRestoreBytes); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"velocity.toml", "forwarding.secret", "server.jar", "plugins/test/config.yml"} {
+		if got, err := os.ReadFile(filepath.Join(dest, name)); err != nil || string(got) != name {
+			t.Fatalf("missing or damaged %s: %v", name, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(dest, "logs/latest.log")); !os.IsNotExist(err) {
+		t.Fatal("included active logs")
+	}
+}
+
+func TestOnlineVelocityMissingConfigFailsClosed(t *testing.T) {
+	_, database, srv, rt, mgr := newScriptedStack(t, "velocity", "running")
+	if _, err := mgr.Create(context.Background(), srv, "live", ""); err == nil || !strings.Contains(err.Error(), "velocity.toml") {
+		t.Fatalf("missing config: %v", err)
+	}
+	if backupStatus(t, database, srv.ID) != "failed" || rt.stops != 0 || len(rt.commands) != 0 {
+		t.Fatal("unsafe live backup")
+	}
+}
+
+func TestVelocitySnapshotRejectsChangedFiles(t *testing.T) {
+	root, err := os.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	const name = "velocity.toml"
+	if err := root.WriteFile(name, []byte("original"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	info, err := root.Stat(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot := velocitySnapshot{root: root, files: make(map[string]os.FileInfo)}
+	if err := snapshot.copyFile(io.Discard, name, info); err != nil {
+		t.Fatal(err)
+	}
+	if err := root.WriteFile(name, []byte("changed during backup"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := snapshot.verify(context.Background()); err == nil {
+		t.Fatal("accepted a modified configuration")
+	}
+}

@@ -917,6 +917,24 @@ func (d *DB) GetBackup(id string) (*models.Backup, error) {
 	return &b, nil
 }
 
+// ServersWithReadyBackups supplies dashboard coverage in one query.
+func (d *DB) ServersWithReadyBackups() (map[string]bool, error) {
+	rows, err := d.sql.Query("SELECT DISTINCT server_id FROM backups WHERE status = 'ready'")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	ready := make(map[string]bool)
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ready[id] = true
+	}
+	return ready, rows.Err()
+}
+
 func (d *DB) ListBackups(serverID string) ([]models.Backup, error) {
 	rows, err := d.sql.Query(
 		`SELECT id, server_id, name, notes, file_path, storage, remote_key, remote_destination, size_bytes, sha256, status, locked, created_at

@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.0.0-rc.3
+
+- Back up a running Velocity proxy without disconnecting players. Live backups
+  exclude the top-level logs directory and fail if Outpost detects file changes
+  during the copy. Use an offline backup for plugins that need a clean shutdown.
+- Scheduled console commands skip offline servers. Other actions in the same
+  schedule still run, and the history shows which commands were skipped.
+- Dashboard cards warn users with backup access when a server has no ready
+  backups.
+
 ## 1.0.0-rc.2
 
 - Outpost serves the Model Context Protocol at `/api/mcp`. Agents connect

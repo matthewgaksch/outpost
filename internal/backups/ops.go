@@ -222,11 +222,15 @@ func (m *Manager) archiveBody(ctx context.Context, srv *models.Server, name, not
 	// Write the gzip aside and rename it into place only after it is closed,
 	// so a download of the final path cannot observe a partial archive.
 	partial := archivePath + ".partial"
-	size, sum, skipped, err := archiveServerDir(ctx, serverDir, partial)
+	size, sum, skipped, err := archiveServerDir(ctx, serverDir, partial, running && srv.Game == "velocity")
 	if err != nil {
 		return fail(err)
 	}
-	if note := skippedSymlinksNote(skipped); note != "" {
+	note := skippedSymlinksNote(skipped)
+	if running && srv.Game == "velocity" {
+		note = strings.TrimSpace("Live Velocity backup excludes the logs directory.\n" + note)
+	}
+	if note != "" {
 		if b.Notes != "" {
 			b.Notes += "\n"
 		}
@@ -370,6 +374,9 @@ func (m *Manager) readyLocalWithWarning(prune func() error, b *models.Backup, si
 
 func (m *Manager) flushWorld(ctx context.Context, srv *models.Server) error {
 	switch srv.Game {
+	case "velocity":
+		// No world to flush. The archive checks for concurrent file changes.
+		return nil
 	case "minecraft-java":
 		// save-on is sent by the caller after the archive returns. The hold stays armed until then.
 		m.runtime.ArmSaveResume(srv.ID, "save-on")
@@ -717,7 +724,16 @@ func skippedSymlinksNote(paths []string) string {
 // not archived: a game or mod may create them, and following one could copy
 // data from outside the server. They are returned so the backup can record
 // what was left out, instead of failing the whole backup.
-func archiveServerDir(ctx context.Context, srcDir, destArchive string) (int64, string, []string, error) {
+func archiveServerDir(ctx context.Context, srcDir, destArchive string, liveVelocity bool) (int64, string, []string, error) {
+	var live *velocitySnapshot
+	if liveVelocity {
+		root, err := os.OpenRoot(srcDir)
+		if err != nil {
+			return 0, "", nil, err
+		}
+		defer root.Close()
+		live = &velocitySnapshot{root: root, files: make(map[string]os.FileInfo)}
+	}
 	var skipped []string
 	if err := os.MkdirAll(filepath.Dir(destArchive), 0o755); err != nil {
 		return 0, "", nil, err
@@ -742,6 +758,9 @@ func archiveServerDir(ctx context.Context, srcDir, destArchive string) (int64, s
 		if rerr != nil || rel == "." {
 			return rerr
 		}
+		if live != nil && rel == "logs" && info.IsDir() {
+			return filepath.SkipDir
+		}
 		if info.Mode()&os.ModeSymlink != 0 {
 			skipped = append(skipped, filepath.ToSlash(rel))
 			return nil
@@ -756,6 +775,12 @@ func archiveServerDir(ctx context.Context, srcDir, destArchive string) (int64, s
 		}
 		if !info.Mode().IsRegular() {
 			return nil
+		}
+		if live != nil {
+			if err := tw.WriteHeader(hdr); err != nil {
+				return err
+			}
+			return live.copyFile(tw, rel, info)
 		}
 		snap, size, serr := snapshotRegular(p)
 		if serr != nil {
@@ -775,6 +800,9 @@ func archiveServerDir(ctx context.Context, srcDir, destArchive string) (int64, s
 		return copyErr
 	})
 
+	if err == nil && live != nil {
+		err = live.verify(ctx)
+	}
 	if closeErr := tw.Close(); err == nil {
 		err = closeErr
 	}
@@ -828,13 +856,17 @@ func snapshotRegular(path string) (string, int64, error) {
 }
 
 func openWithTimeout(path string, timeout time.Duration) (*os.File, error) {
+	return openFileWithTimeout(os.Open, path, timeout)
+}
+
+func openFileWithTimeout(open func(string) (*os.File, error), path string, timeout time.Duration) (*os.File, error) {
 	type result struct {
 		f   *os.File
 		err error
 	}
 	ch := make(chan result, 1)
 	go func() {
-		f, err := os.Open(path)
+		f, err := open(path)
 		ch <- result{f, err}
 	}()
 	timer := time.NewTimer(timeout)
