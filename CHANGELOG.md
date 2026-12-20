@@ -9,15 +9,23 @@
   schedule still run, and the history shows which commands were skipped.
 - Dashboard cards warn users with backup access when a server has no ready
   backups.
+- Connect agents to the panel through the [MCP endpoint](docs/mcp.md) at
+  `/api/mcp`. Each tool checks the API key's scope and the user's permissions.
+  Outpost rejects undeclared arguments and rechecks keys before console reads.
+- API keys now need admin scope for privileged server settings, proxy changes
+  and host details. Use a signed-in session to manage administrator accounts,
+  change passwords or assign roles.
+- Backup retention keeps the newest snapshot when remote uploads finish out
+  of order. Server deletion waits for pending uploads before remote cleanup.
+- Kill interrupts queued starts and recovery attempts. A later manual start
+  still works. Long operations no longer block a force stop.
+- Editing, disabling or deleting a schedule prevents queued actions from
+  running with stale settings or overwriting the next run time.
+- Minecraft Java, Bedrock and Terraria backups check for completed saves
+  more strictly so chat or partial console messages cannot trigger a copy.
 
 ## 1.0.0-rc.2
 
-- Outpost serves the Model Context Protocol at `/api/mcp`. Agents connect
-  with a scoped API key and get tools for servers, settings, the console,
-  files, backups, schedules and administration, with the same permission
-  checks and audit log as the panel. See docs/mcp.md.
-- API keys can no longer change a user's password or role or create an
-  administrator. These need a signed-in session.
 - Native Linux installs and self-updates use amd64 and arm64 binaries
   with SHA-256 checksums from the latest GitHub release.
 - The Homebrew cask installs and updates the Docker panel on macOS and Linux.

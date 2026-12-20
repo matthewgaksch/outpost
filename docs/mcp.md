@@ -71,7 +71,7 @@ bearer_token_env_var = "OUTPOST_API_KEY"
 To check the endpoint by hand:
 
 ```bash
-curl -s https://outpost.example.com/api/mcp -H "Authorization: Bearer opk_YOUR_KEY" -H "Content-Type: application/json" -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
+curl -s https://outpost.example.com/api/mcp -H "Authorization: Bearer ${OUTPOST_API_KEY:?Set OUTPOST_API_KEY}" -H "Content-Type: application/json" -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
 ```
 
 ## Tools

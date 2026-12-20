@@ -1,6 +1,6 @@
 .PHONY: ui build vet test dev-backend dev-ui clean
 
-VERSION ?= 1.0.0-rc.2
+VERSION ?= 1.0.0-rc.3
 COMMIT ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo "")
 # List packages explicitly: ./... would also pick up stray Go files in bin/.
 GO_PKGS := ./cmd/... ./internal/... ./web/...

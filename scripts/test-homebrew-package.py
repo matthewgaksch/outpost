@@ -28,7 +28,7 @@ with tempfile.TemporaryDirectory() as tmp:
         (root / f"outpost-abcdef0-{arch}.tar.gz").write_bytes(payload)
         rows.append(f"{arch} abcdef0 {hashlib.sha256(payload).hexdigest()}\n")
     legacy.write_text("".join(rows))
-    version = "1.0.0-rc.2"
+    version = "1.0.0-rc.3"
     manifest.write_text(f"outpost preview {version} 123\n" + legacy.read_text())
     subprocess.run(["openssl", "dgst", "-sha256", "-sign", key, "-out", str(manifest) + ".sig",
                     manifest], check=True)

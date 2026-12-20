@@ -32,7 +32,7 @@ for v in 1 2; do
     else echo unused > "$file"; fi
     echo "$cpu $tag $(openssl dgst -sha256 "$file" |awk '{print $NF}')" >> "$d/images"
   done
-  python3 "$d/scripts/package-homebrew.py" "$d/images" "$d/v$v" --version "1.0.0-rc.$v"
+  python3 "$d/scripts/package-homebrew.py" "$d/images" "$d/v$v" --version "1.0.0-rc.$((v + 1))"
   sed "s|https://outpost.gaksch.net/downloads|file://$d/v$v|" "$d/v$v/outpost.rb" > "$d/$v.rb"
 done
 git init -q "$tap"
@@ -87,7 +87,7 @@ check_state() {
 # the old cask, previous database and panel before the real upgrade.
 sed -e 's/^  n=0$/  if grep -q aabbbcc02 .env; then return 1; fi; n=0/' "$d/scripts/homebrew.sh" > "$d/broken"
 mv "$d/broken" "$d/scripts/homebrew.sh"
-python3 "$d/scripts/package-homebrew.py" "$d/images" "$d/bad" --version 1.0.0-rc.1.1
+python3 "$d/scripts/package-homebrew.py" "$d/images" "$d/bad" --version 1.0.0-rc.2.1
 sed "s|https://outpost.gaksch.net/downloads|file://$d/bad|" "$d/bad/outpost.rb" > "$tap/Casks/outpost.rb"
 if brew upgrade outpost; then echo "Expected health check failure"; exit 1; fi
 "$ctl" status

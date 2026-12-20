@@ -9,7 +9,7 @@ RUN pnpm run build
 FROM --platform=$BUILDPLATFORM golang:1.27.4-alpine AS go-builder
 ARG TARGETOS
 ARG TARGETARCH
-ARG VERSION=1.0.0-rc.2
+ARG VERSION=1.0.0-rc.3
 ARG COMMIT=
 ARG BUILD_AT=
 WORKDIR /src

@@ -8,7 +8,7 @@ docker --context desktop-linux version --format '{{.Server.Os}} {{.Server.Versio
 
 ## Install with Windows Setup
 
-The private RC2 build is `Gaksch-Outpost-Setup-1.0.0-rc.2.exe`.
+The planned RC3 installer is `Gaksch-Outpost-Setup-1.0.0-rc.3.exe`.
 Verify the signed release inventory before running it. Windows will show an
 unknown publisher because this build has no Authenticode signature. Both
 Linux Docker images are bundled. Setup selects AMD64 or ARM64 from the

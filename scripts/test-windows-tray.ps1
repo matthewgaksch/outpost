@@ -22,6 +22,11 @@ Test-Release '1.0.0-rc.2' '1.0.0-rc.2' $false
 Test-Release '1.0.0' '1.1.0-rc.1' $false
 Test-Release '1.0.0-rc.2' '1.0.0' $true
 
+Test-Release '1.0.0-rc.2' '1.0.0-rc.3' $true
+Test-Release '1.0.0-rc.3' '1.0.0-rc.2' $false
+Test-Release '1.0.0-rc.3' '1.0.0-rc.3' $false
+Test-Release '1.0.0-rc.3' '1.0.0' $true
+
 # Exercise the actual process with no installed controller and no Docker changes.
 $first = Start-Process $exe -ArgumentList '19983','1.0.0' -PassThru
 try {
