@@ -786,6 +786,9 @@ try {
                 $probe = Join-Path $programRoot ([IO.Path]::GetRandomFileName())
                 [IO.File]::Open($probe, 'CreateNew', 'Write', 'None').Dispose()
                 [IO.File]::Delete($probe)
+                # Close the tray before changing anything, so a tray that cannot be
+                # closed stops Setup while the previous panel is still in place.
+                Close-OutpostTray
             }
             if ($Image -eq 'outpost-bundled') {
                 $Image = Import-OutpostBundle
@@ -861,7 +864,6 @@ volumes:
                 throw
             }
 
-            if ($Setup) { Close-OutpostTray }
             if ($PSCommandPath -ne $installScript) {
                 Copy-Item -LiteralPath $PSCommandPath -Destination $installScript -Force
             }

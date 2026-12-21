@@ -98,3 +98,25 @@ try {
     } finally { [IO.File]::Delete($compose) }
 }
 'Windows preference tests passed.'
+
+# Setup must close the tray before it changes the panel. If the tray cannot be closed,
+# Setup then stops with the previous panel, files and registration still in place.
+$install = $null
+foreach ($switch in $ast.FindAll({ $args[0] -is [Management.Automation.Language.SwitchStatementAst] }, $true)) {
+    foreach ($clause in $switch.Clauses) {
+        if ($clause.Item1.Extent.Text -eq "'Install'") { $install = $clause.Item2 }
+    }
+}
+if (-not $install) { throw 'Install action not found' }
+function Get-FirstCall($Name, $Argument) {
+    $calls = $install.FindAll({ $args[0] -is [Management.Automation.Language.CommandAst] -and
+        $args[0].GetCommandName() -eq $Name -and
+        (-not $Argument -or $args[0].CommandElements[1].Extent.Text -eq $Argument) }, $true)
+    if (-not $calls) { throw "$Name not found in the Install action" }
+    return ($calls | ForEach-Object { $_.Extent.StartOffset } | Measure-Object -Minimum).Minimum
+}
+$close = Get-FirstCall 'Close-OutpostTray'
+foreach ($change in @(@('Import-OutpostBundle', $null), @('Invoke-Docker', 'volume'), @('Invoke-OutpostCompose', 'up'))) {
+    if ($close -gt (Get-FirstCall $change[0] $change[1])) { throw "Setup closes the tray after $($change[0])" }
+}
+'Windows Setup order tests passed.'
