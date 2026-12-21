@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.0.0-rc.4
+
+- Windows Setup closes the Outpost tray before it changes the panel. If the
+  tray cannot be closed, Setup stops and leaves the previous panel, files and
+  installed version in place.
+- Update golang.org/x/crypto to 0.62.0, used for SFTP, SSH and password
+  hashing, and refresh web dependencies.
+
 ## 1.0.0-rc.3
 
 - Back up a running Velocity proxy without disconnecting players. Live backups

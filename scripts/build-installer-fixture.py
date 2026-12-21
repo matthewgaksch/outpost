@@ -99,6 +99,6 @@ function Get-DockerDesktop([switch]$Installing) { return @{} }
     text = text[:text.index("function Wait-Outpost")] + "function Wait-Outpost($url) {}\n" + text[text.index("function Get-OutpostSettings"):]
     text = text[:text.index("            if ($Image -eq 'outpost-bundled')")] + text[text.index("            Invoke-Docker volume create"):]
     ps.write_text(text)
-    for version in ("1.0.0-preview.3cbd51a", "1.0.0-rc.1", "1.0.0-rc.2", "1.0.0-rc.3", "1.0.0", "1.1.0"):
+    for version in ("1.0.0-preview.3cbd51a", "1.0.0-rc.1", "1.0.0-rc.2", "1.0.0-rc.3", "1.0.0-rc.4", "1.0.0", "1.1.0"):
         subprocess.run([os.environ.get("MAKENSIS", "makensis"), "-V2", "-DOUTPOST_VERSION=" + version,
                         "-DOUTPOST_OUTPUT=" + str(output / (version + ".exe")), str(nsi)], check=True)

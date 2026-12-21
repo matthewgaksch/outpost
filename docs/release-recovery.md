@@ -1,4 +1,4 @@
-# Release and recovery guide for 1.0.0-rc.3
+# Release and recovery guide for 1.0.0-rc.4
 
 The signed preview is for the website Docker installer on Linux and macOS.
 Only the preview channel has a candidate. Stable and development feeds are

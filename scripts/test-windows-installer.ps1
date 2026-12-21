@@ -34,9 +34,13 @@ Install-Fixture '1.0.0-rc.2'
 Install-Fixture '1.0.0-rc.3'
 Install-Fixture '1.0.0-rc.2' -Reject
 if ((Get-ItemProperty $key).DisplayVersion -ne '1.0.0-rc.3') { throw 'Downgrade changed installed version' }
+Install-Fixture '1.0.0-rc.4'
+Install-Fixture '1.0.0-rc.3' -Reject
+if ((Get-ItemProperty $key).DisplayVersion -ne '1.0.0-rc.4') { throw 'Downgrade changed installed version' }
 Install-Fixture '1.0.0-rc.1' -Reject
 Install-Fixture '1.0.0-preview.3cbd51a' -Reject
 Install-Fixture '1.0.0'
+Install-Fixture '1.0.0-rc.4' -Reject
 Install-Fixture '1.0.0-rc.3' -Reject
 Install-Fixture '1.0.0-rc.2' -Reject
 if (!(Test-Path $settings) -or !(Test-Path $startup)) { throw 'Missing shortcuts' }
