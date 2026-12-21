@@ -66,6 +66,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           sha256sum --strict -c checksums.txt
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $GITHUB_REF_NAME already exists; skipping creation."
+            exit 0
+          fi
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
             --verify-tag --latest --title "Gaksch Outpost $GITHUB_REF_NAME" \
             --notes-file notes.md outpost-linux-amd64 outpost-linux-arm64 \
