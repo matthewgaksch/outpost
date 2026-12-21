@@ -31,28 +31,43 @@ try {
     throw 'Missing settings were silently reset'
 } catch { if ($_.Exception.Message -notlike 'Saved Outpost ports are missing*') { throw } }
 
-$listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
-try {
-    $listener.Start()
-    $busy = $listener.LocalEndpoint.Port
-    if (Test-OutpostPort $busy) { throw 'Failed to detect a real TCP listener' }
-    $free = Find-OutpostPort $busy 8080
-    if (-not (Test-OutpostPort $free)) { throw 'Probe did not release the port' }
-    Assert-Pair (Resolve-OutpostPorts $busy $free @($busy) $true $false) "$busy,$free"
-    foreach ($existing in @($false, $true)) {
-        try {
-            Resolve-OutpostPorts $busy $free @() $existing $false
-            throw 'Silent install changed a busy port'
-        } catch { if ($_.Exception.Message -notlike '*-Port *-SftpPort *') { throw } }
-    }
-    $approve = $false
-    if (Resolve-OutpostPorts $busy $free @() $false $true) { throw 'Cancellation was ignored' }
-    $approve = $true
-    $pair = Resolve-OutpostPorts $busy $free @() $false $true
-    if ($pair[0] -in $busy,$free -or $pair[1] -ne $free) { throw 'Wrong web alternative' }
-    $pair = Resolve-OutpostPorts $free $busy @() $false $true
-    if ($pair[1] -in $busy,$free -or $pair[0] -ne $free) { throw 'Wrong SFTP alternative' }
-} finally { $listener.Stop() }
+# Real sockets: detection and probe release. The OS assigns ports from the ephemeral
+# range, where other processes on a shared runner can take a neighbouring port at any
+# moment, so retry a few times. A real bug fails every attempt.
+for ($attempt = 1; ; $attempt++) {
+    $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
+    try {
+        $listener.Start()
+        $busy = $listener.LocalEndpoint.Port
+        if (Test-OutpostPort $busy) { throw 'Failed to detect a real TCP listener' }
+        $free = Find-OutpostPort $busy 8080
+        if ($free -in $busy,8080) { throw 'Find-OutpostPort returned an excluded port' }
+        if (-not (Test-OutpostPort $free)) { throw 'Probe did not release the port' }
+        break
+    } catch {
+        if ($attempt -ge 3) { throw }
+        Write-Host "Real port check attempt $attempt failed: $($_.Exception.Message). Retrying."
+    } finally { $listener.Stop() }
+}
+
+# Port selection logic: fake availability so no other process can change the result.
+$unavailable = @(18080)
+function Test-OutpostPort([int]$Number) { return $Number -notin $unavailable }
+$busy = 18080
+$free = Find-OutpostPort $busy 8080
+Assert-Pair @($free) '18081'
+Assert-Pair (Resolve-OutpostPorts $busy $free @($busy) $true $false) "$busy,$free"
+foreach ($existing in @($false, $true)) {
+    try {
+        Resolve-OutpostPorts $busy $free @() $existing $false
+        throw 'Silent install changed a busy port'
+    } catch { if ($_.Exception.Message -notlike '*-Port *-SftpPort *') { throw } }
+}
+$approve = $false
+if (Resolve-OutpostPorts $busy $free @() $false $true) { throw 'Cancellation was ignored' }
+$approve = $true
+Assert-Pair (Resolve-OutpostPorts $busy $free @() $false $true) '18082,18081'
+Assert-Pair (Resolve-OutpostPorts $free $busy @() $false $true) '18081,18082'
 
 # Make consecutive unavailable ports deterministic even on shared runners.
 function Test-OutpostPort([int]$Number) { return $Number -notin 8080,8081,2022,2023 }
