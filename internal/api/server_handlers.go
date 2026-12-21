@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -26,6 +27,7 @@ import (
 const proxyLoopbackError = "a Velocity proxy is the public entry point for players and cannot be bound to 127.0.0.1; bind its backend servers instead"
 
 type ServerView struct {
+	HasReadyBackup *bool `json:"has_ready_backup,omitempty"`
 	models.Server
 	ProxyName string `json:"proxy_name,omitempty"`
 	// RestartReason is set when a configuration change only takes effect
@@ -132,6 +134,10 @@ func (s *Server) handleListServers(w http.ResponseWriter, r *http.Request) {
 	for _, srv := range list {
 		proxyNames[srv.ID] = srv.Name
 	}
+	ready, coverageErr := s.db.ServersWithReadyBackups()
+	if coverageErr != nil {
+		log.Printf("dashboard backup coverage: %v", coverageErr)
+	}
 	views := make([]ServerView, 0, len(list))
 	for _, srv := range list {
 		proxyName := ""
@@ -143,7 +149,12 @@ func (s *Server) handleListServers(w http.ResponseWriter, r *http.Request) {
 				proxyNames[srv.ProxyID] = proxyName
 			}
 		}
-		views = append(views, s.toServerViewWithProxyName(u, srv, proxyName))
+		view := s.toServerViewWithProxyName(u, srv, proxyName)
+		if coverageErr == nil && slices.Contains(view.Permissions, auth.PermBackups) {
+			hasBackup := ready[srv.ID]
+			view.HasReadyBackup = &hasBackup
+		}
+		views = append(views, view)
 	}
 	writeJSON(w, http.StatusOK, views)
 }
@@ -405,10 +416,7 @@ func (s *Server) handleCreateServer(w http.ResponseWriter, r *http.Request) {
 	s.recordAudit(u, srv.ID, "server.create", srv.Game+"/"+srv.Variant+" "+srv.Version)
 
 	if req.StartNow && s.runtime != nil {
-		srvCopy := *srv
-		go func() {
-			_ = s.runtime.Start(context.Background(), &srvCopy)
-		}()
+		s.runtime.QueueStart(*srv, false)
 	}
 
 	writeJSON(w, http.StatusCreated, s.toServerView(u, *srv))
@@ -448,7 +456,7 @@ func (s *Server) handleUpdateServer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	isAdmin := u.Role == models.RoleAdmin
+	isAdmin := hasAdminAccess(r)
 	if !isAdmin && (req.EnableNetherNet || req.Port != nil || req.ExtraPorts != nil || req.BindLoopback != nil || req.MemoryMB != nil || req.MemoryOverheadMB != nil || req.CPULimit != nil || req.MaxBackups != nil || req.JavaVersion != nil || req.ExtraArgs != nil || req.RestartPolicy != nil) {
 		writeError(w, http.StatusForbidden, "only administrators can modify server resources, ports, retention, or JVM flags")
 		return
@@ -593,7 +601,7 @@ func (s *Server) handleDeleteServer(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if u.Role != models.RoleAdmin && srv.OwnerID != u.ID {
+	if !hasAdminAccess(r) && srv.OwnerID != u.ID {
 		writeError(w, http.StatusForbidden, "only the owner or an admin can delete a server")
 		return
 	}
@@ -609,7 +617,7 @@ func (s *Server) handleDeleteServer(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if s.backups != nil {
-		s.backups.DeleteAllForServer(r.Context(), srv.ID)
+		s.backups.DeleteAllForServer(context.WithoutCancel(r.Context()), srv.ID)
 	}
 	_ = os.RemoveAll(s.cfg.ServerDataDir(srv.ID))
 	_ = os.RemoveAll(s.cfg.BackupsDir(srv.ID))
@@ -678,7 +686,7 @@ func (s *Server) handleServerPower(w http.ResponseWriter, r *http.Request) {
 	srvCopy := *srv
 	switch req.Action {
 	case "start":
-		go func() { _ = s.runtime.Start(context.Background(), &srvCopy) }()
+		s.runtime.QueueStart(srvCopy, false)
 	case "stop", "restart":
 		if req.DelaySeconds > 0 {
 			pending, err := s.runtime.SchedulePower(&srvCopy, docker.SchedulePowerOptions{
@@ -703,7 +711,7 @@ func (s *Server) handleServerPower(w http.ResponseWriter, r *http.Request) {
 		if req.Action == "stop" {
 			go func() { _ = s.runtime.Stop(context.Background(), &srvCopy) }()
 		} else {
-			go func() { _ = s.runtime.Restart(context.Background(), &srvCopy) }()
+			s.runtime.QueueStart(srvCopy, true)
 		}
 	case "cancel":
 		cancelled := s.runtime.CancelPendingPower(srv.ID)
@@ -910,7 +918,7 @@ func (s *Server) handleReinstallServer(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid JSON")
 		return
 	}
-	if req.WipeFiles && u.Role != models.RoleAdmin && srv.OwnerID != u.ID {
+	if req.WipeFiles && !hasAdminAccess(r) && srv.OwnerID != u.ID {
 		writeError(w, http.StatusForbidden, "only the server owner or an admin can wipe server files during reinstall")
 		return
 	}
@@ -968,7 +976,13 @@ func (s *Server) handleReinstallServer(w http.ResponseWriter, r *http.Request) {
 		srv.InstalledBuild = ""
 		srv.LatestBuild = ""
 		srv.ContainerID = ""
-		return s.db.UpdateServer(srv)
+		if err := s.db.UpdateServer(srv); err != nil {
+			return err
+		}
+		if req.StartNow && s.runtime != nil {
+			s.runtime.QueueStartLocked(*srv)
+		}
+		return nil
 	}
 	var reinstallErr error
 	if s.runtime != nil {
@@ -983,10 +997,6 @@ func (s *Server) handleReinstallServer(w http.ResponseWriter, r *http.Request) {
 	s.invalidateDiskCache(srv.ID)
 	s.recordAudit(u, srv.ID, "server.reinstall", fmt.Sprintf("wipe=%t", req.WipeFiles))
 
-	if req.StartNow && !req.WipeFiles && s.runtime != nil {
-		srvCopy := *srv
-		go func() { _ = s.runtime.Start(context.Background(), &srvCopy) }()
-	}
 	writeJSON(w, http.StatusOK, s.toServerView(u, *srv))
 }
 

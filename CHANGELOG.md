@@ -1,5 +1,29 @@
 # Changelog
 
+## 1.0.0-rc.3
+
+- Back up a running Velocity proxy without disconnecting players. Live backups
+  exclude the top-level logs directory and fail if Outpost detects file changes
+  during the copy. Use an offline backup for plugins that need a clean shutdown.
+- Scheduled console commands skip offline servers. Other actions in the same
+  schedule still run, and the history shows which commands were skipped.
+- Dashboard cards warn users with backup access when a server has no ready
+  backups.
+- Connect agents to the panel through the [MCP endpoint](docs/mcp.md) at
+  `/api/mcp`. Each tool checks the API key's scope and the user's permissions.
+  Outpost rejects undeclared arguments and rechecks keys before console reads.
+- API keys now need admin scope for privileged server settings, proxy changes
+  and host details. Use a signed-in session to manage administrator accounts,
+  change passwords or assign roles.
+- Backup retention keeps the newest snapshot when remote uploads finish out
+  of order. Server deletion waits for pending uploads before remote cleanup.
+- Kill interrupts queued starts and recovery attempts. A later manual start
+  still works. Long operations no longer block a force stop.
+- Editing, disabling or deleting a schedule prevents queued actions from
+  running with stale settings or overwriting the next run time.
+- Minecraft Java, Bedrock and Terraria backups check for completed saves
+  more strictly so chat or partial console messages cannot trigger a copy.
+
 ## 1.0.0-rc.2
 
 - Native Linux installs and self-updates use amd64 and arm64 binaries

@@ -2,7 +2,6 @@ package api
 
 import (
 	"bytes"
-	"context"
 	"errors"
 	"fmt"
 	"image"
@@ -578,8 +577,7 @@ func (s *Server) handlePublicStartServer(w http.ResponseWriter, r *http.Request)
 	s.publicLastStart[srv.ID] = time.Now()
 	s.publicStartMu.Unlock()
 
-	srvCopy := *srv
-	go func() { _ = s.runtime.Start(context.Background(), &srvCopy) }()
+	s.runtime.QueueStart(*srv, false)
 
 	s.recordAudit(nil, srv.ID, "server.public_start", "started via public page by "+ip)
 	writeJSON(w, http.StatusAccepted, map[string]string{"status": "installing"})

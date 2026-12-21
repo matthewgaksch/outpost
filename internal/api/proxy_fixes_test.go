@@ -126,11 +126,7 @@ func TestProxyRestartReminderPersists(t *testing.T) {
 
 	// Start the proxy offline against the mock engine: its reminder clears,
 	// the backend's stays until the backend itself restarts.
-	velData := panel.cfg.ServerDataDir(velID)
-	seedPrebuiltJar(t, velData, "velocity-3.5.1-1")
-	if err := panel.db.UpdateServerBuilds(velID, "velocity-3.5.1-1", "velocity-3.5.1-1"); err != nil {
-		t.Fatal(err)
-	}
+	seedPrebuiltJar(t, panel, velID, "velocity-3.5.1-1")
 	vel, err := panel.db.GetServer(velID)
 	if err != nil {
 		t.Fatal(err)
@@ -138,7 +134,7 @@ func TestProxyRestartReminderPersists(t *testing.T) {
 	if err := panel.runtime.Start(t.Context(), vel); err != nil {
 		t.Fatalf("start proxy: %v", err)
 	}
-	toml, err := os.ReadFile(filepath.Join(velData, "velocity.toml"))
+	toml, err := os.ReadFile(filepath.Join(panel.cfg.ServerDataDir(velID), "velocity.toml"))
 	if err != nil || !strings.Contains(string(toml), `try = ["lobby"]`) {
 		t.Fatalf("velocity.toml not regenerated with the route: %v\n%s", err, toml)
 	}

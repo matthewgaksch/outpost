@@ -140,7 +140,7 @@ func (s *Server) buildProxyRouteView(r models.ProxyRoute, byID map[string]models
 }
 
 func (s *Server) handleGetProxyNetwork(w http.ResponseWriter, r *http.Request) {
-	u, srv, ok := s.loadServerWithPerm(w, r, auth.PermSettings)
+	_, srv, ok := s.loadServerWithPerm(w, r, auth.PermSettings)
 	if !ok {
 		return
 	}
@@ -155,7 +155,7 @@ func (s *Server) handleGetProxyNetwork(w http.ResponseWriter, r *http.Request) {
 	}
 	byID := make(map[string]models.Server)
 	eligible := make([]eligibleBackendView, 0)
-	if u.Role == models.RoleAdmin {
+	if hasAdminAccess(r) {
 		allServers, err := s.db.ListServers()
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, err.Error())
@@ -209,7 +209,7 @@ func (s *Server) handleCreateProxyRoute(w http.ResponseWriter, r *http.Request) 
 	if !ok {
 		return
 	}
-	if u.Role != models.RoleAdmin {
+	if !hasAdminAccess(r) {
 		writeError(w, http.StatusForbidden, "only administrators can link servers to a proxy")
 		return
 	}
@@ -338,7 +338,7 @@ func (s *Server) handleUpdateProxyRoute(w http.ResponseWriter, r *http.Request) 
 	if !ok {
 		return
 	}
-	if u.Role != models.RoleAdmin {
+	if !hasAdminAccess(r) {
 		writeError(w, http.StatusForbidden, "only administrators can modify proxy routes")
 		return
 	}
@@ -434,7 +434,7 @@ func (s *Server) handleReorderProxyRoutes(w http.ResponseWriter, r *http.Request
 	if !ok {
 		return
 	}
-	if u.Role != models.RoleAdmin {
+	if !hasAdminAccess(r) {
 		writeError(w, http.StatusForbidden, "only administrators can reorder proxy routes")
 		return
 	}
@@ -477,7 +477,7 @@ func (s *Server) handleDeleteProxyRoute(w http.ResponseWriter, r *http.Request) 
 	if !ok {
 		return
 	}
-	if u.Role != models.RoleAdmin {
+	if !hasAdminAccess(r) {
 		writeError(w, http.StatusForbidden, "only administrators can remove proxy routes")
 		return
 	}
@@ -524,7 +524,7 @@ func (s *Server) handleSyncProxyFloodgate(w http.ResponseWriter, r *http.Request
 	if !ok {
 		return
 	}
-	if u.Role != models.RoleAdmin {
+	if !hasAdminAccess(r) {
 		writeError(w, http.StatusForbidden, "only administrators can sync Floodgate keys")
 		return
 	}

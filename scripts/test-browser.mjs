@@ -169,6 +169,9 @@ try {
     await until(() => text(server.name), 'authenticated server listing');
     assert((await page.send('Network.getCookies',{urls:[base]})).cookies.some(c => c.httpOnly));
   });
+  await check('Dashboard warns when the server has no successful backups', async () => {
+    await until(() => text('No successful backups available'), 'backup warning');
+  });
   await nav('/servers/' + server.id);
   await check('Authenticated console reconnect after closing the real WebSocket', async () => {
     await until(() => evalUI('window.auditSockets?.some(ws => ws.readyState === 1)'), 'open console socket');

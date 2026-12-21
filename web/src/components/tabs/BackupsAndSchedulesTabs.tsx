@@ -341,8 +341,8 @@ export function SchedulesTab({ server, notify }: { server: Server; notify: (msg:
 
   const runNow = async (sc: Schedule) => {
     try {
-      await api.runSchedule(server.id, sc.id);
-      notify(`Executed "${sc.name}"`);
+      const run = await api.runSchedule(server.id, sc.id);
+      notify(`"${sc.name}" — ${run.status}`, run.status === 'failed');
       load();
       viewRuns(sc.id);
     } catch (err: any) {
@@ -573,7 +573,7 @@ export function SchedulesTab({ server, notify }: { server: Server; notify: (msg:
             {runs.map((r) => (
               <div key={r.id} className="p-3 rounded-xl bg-[#222226] border border-white/[0.08] text-xs">
                 <div className="flex items-center justify-between">
-                  <span className={r.status === 'success' ? 'text-white font-semibold' : 'text-red-400 font-semibold'}>
+                  <span className={`font-semibold ${r.status === 'failed' ? 'text-red-400' : r.status === 'skipped' ? 'text-amber-300' : 'text-white'}`}>
                     {r.status.toUpperCase()}
                   </span>
                   <span className="text-neutral-400">{new Date(r.started_at).toLocaleString()}</span>

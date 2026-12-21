@@ -268,6 +268,9 @@ func (s *Server) registerRoutes() {
 	// WebSocket
 	s.mux.HandleFunc("GET /ws/servers/{id}", s.requireAuth(s.handleServerWS))
 
+	// Model Context Protocol for agents (bearer API keys only; see mcp.go)
+	s.mux.HandleFunc("/api/mcp", s.handleMCP)
+
 	// SPA static handler
 	s.mux.Handle("/", s.handleSPA())
 }
@@ -329,8 +332,13 @@ func (s *Server) authenticateRequestSession(r *http.Request) (*models.User, []st
 		if err != nil {
 			return nil, nil, "", "", err
 		}
-		go func(id string) { _ = s.db.TouchAPIKeyLastUsed(id) }(ak.ID)
 		scopes := auth.SanitizeAPIScopes(ak.Scopes, u.Role == models.RoleAdmin)
+		// A nil scope slice denotes an interactive login. Never let a key
+		// with no remaining grants acquire session privileges.
+		if len(ak.Scopes) == 0 || len(scopes) == 0 {
+			return nil, nil, "", "", errors.New("API key has no valid scopes")
+		}
+		go func(id string) { _ = s.db.TouchAPIKeyLastUsed(id) }(ak.ID)
 		return u, scopes, ak.ID, "", nil
 	}
 
@@ -392,19 +400,27 @@ func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
+// Mixed-access routes must check both role and key scope for admin-only fields.
+func hasAdminAccess(r *http.Request) bool {
+	u := userFromCtx(r.Context())
+	scopes, key := apiScopesFromCtx(r.Context())
+	return u != nil && u.Role == models.RoleAdmin && (!key || auth.HasScope(scopes, auth.ScopeAdmin))
+}
+
 func (s *Server) requireAdmin(next http.HandlerFunc) http.HandlerFunc {
 	return s.requireAuth(func(w http.ResponseWriter, r *http.Request) {
-		u := userFromCtx(r.Context())
-		if u == nil || u.Role != models.RoleAdmin {
+		if !hasAdminAccess(r) {
 			writeError(w, http.StatusForbidden, "admin access required")
-			return
-		}
-		if scopes, ok := apiScopesFromCtx(r.Context()); ok && !auth.HasScope(scopes, auth.ScopeAdmin) {
-			writeError(w, http.StatusForbidden, "API key lacks admin scope")
 			return
 		}
 		next(w, r)
 	})
+}
+
+// isAPIKeyRequest reports whether the request was authenticated with an API key.
+func isAPIKeyRequest(r *http.Request) bool {
+	_, ok := apiScopesFromCtx(r.Context())
+	return ok
 }
 
 func (s *Server) requireInteractiveAuth(next http.HandlerFunc) http.HandlerFunc {

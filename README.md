@@ -21,6 +21,7 @@ The [website and documentation](https://outpost.gaksch.net) are maintained separ
 - Cron scheduler with multi-step action sequences and execution history.
 - Two-factor authentication (TOTP + recovery codes), scoped API keys (`read`/`write`/`admin`), per-server user permissions, and activity/audit logs.
 - Automatic upstream build checks, software/version switching, and one-click server reinstall.
+- Built-in [MCP server](docs/mcp.md) at `/api/mcp`, so AI agents can manage servers and settings with a scoped API key.
 
 ## Install
 
@@ -59,7 +60,7 @@ version. Local candidates are built separately and are not published by CI.
 
 ### Installer ports and Homebrew
 
-The RC2 Homebrew cask starts the Docker panel and links `outpost-ctl`.
+The Homebrew cask starts the Docker panel and links `outpost-ctl`.
 Use a local Docker engine with Compose v2 on Linux or macOS, including
 OrbStack. Run Homebrew as your normal user. After the cask is published:
 
@@ -82,7 +83,7 @@ The old formula installs only a launcher. Remove it with
 `/opt/outpost`, stay separate. Manage them through the original controller.
 The shell installer supports `--check-ports` and interactive port suggestions.
 
-### Bedrock networking in RC2
+### Bedrock networking
 
 New Bedrock servers use NetherNet. Forward TCP and UDP on the selected port
 to the Docker host. When using a relay, set its advertised IP under game

@@ -220,6 +220,7 @@ export interface Server {
   created_at: string;
   stats?: ContainerStats;
   disk_bytes: number;
+  has_ready_backup?: boolean;
   permissions: string[];
   pending_power?: PendingPowerAction | null;
 }
@@ -366,7 +367,7 @@ export interface Schedule {
 export interface ScheduleRun {
   id: string;
   schedule_id: string;
-  status: 'success' | 'failed';
+  status: 'running' | 'success' | 'skipped' | 'failed';
   output: string;
   started_at: string;
   finished_at?: string;

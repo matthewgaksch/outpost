@@ -77,16 +77,42 @@ func (m *Manager) opFor(serverID string) *serverOp {
 }
 
 // WithServerLock holds the per-server operation mutex for the duration of fn.
-// Start, Stop, Kill, Restart, and RemoveServerContainer take the same mutex.
+// Kill may bypass the mutex to interrupt a stuck operation.
 // Inside fn, call the Locked variants so the lock is not taken twice.
 func (m *Manager) WithServerLock(serverID string, fn func() error) error {
+	return m.withStartIntent(serverID, m.opFor(serverID).startIntent(), fn)
+}
+
+func (m *Manager) withStartIntent(serverID string, intent context.Context, fn func() error) error {
 	op := m.opFor(serverID)
 	op.mu.Lock()
 	defer op.mu.Unlock()
 	if op.deleted {
 		return ErrServerDeleted
 	}
+	op.active = intent
+	defer func() { op.active = nil }()
 	return fn()
+}
+
+// QueueStart snapshots the request before handing it to a goroutine so an
+// intervening Kill also cancels work that has not reached the lock yet.
+func (m *Manager) QueueStart(srv models.Server, restart bool) {
+	m.queueStart(srv, restart, m.opFor(srv.ID).startIntent())
+}
+
+// QueueStartLocked carries the current operation's cancellation through a reinstall.
+func (m *Manager) QueueStartLocked(srv models.Server) {
+	m.queueStart(srv, false, m.opFor(srv.ID).active)
+}
+
+func (m *Manager) queueStart(srv models.Server, restart bool, intent context.Context) {
+	go m.withStartIntent(srv.ID, intent, func() error {
+		if restart {
+			return m.RestartLocked(m.DetachedContext(), &srv)
+		}
+		return m.StartLocked(m.DetachedContext(), &srv)
+	})
 }
 
 func (m *Manager) Start(ctx context.Context, srv *models.Server) error {
@@ -101,10 +127,28 @@ func (m *Manager) Stop(ctx context.Context, srv *models.Server) error {
 	})
 }
 
+// Kill force-stops the server. It is the escape hatch for a stuck server, so
+// it does not wait behind a long operation (a backup, update, restore or
+// scheduled action) holding the server lock: when the lock is busy it kills
+// the container directly, and the busy operation sees the container exit.
 func (m *Manager) Kill(ctx context.Context, srv *models.Server) error {
-	return m.WithServerLock(srv.ID, func() error {
+	op := m.opFor(srv.ID)
+	op.cancelStarts()
+	if op.mu.TryLock() {
+		defer op.mu.Unlock()
+		if op.deleted {
+			return ErrServerDeleted
+		}
 		return m.KillLocked(ctx, srv)
-	})
+	}
+	m.mu.RLock()
+	_, known := m.runtimes[srv.ID]
+	m.mu.RUnlock()
+	if !known && srv.ContainerID == "" {
+		// Deleted, or never started by this panel: nothing to kill.
+		return nil
+	}
+	return m.KillLocked(ctx, srv)
 }
 
 func (m *Manager) Restart(ctx context.Context, srv *models.Server) error {
@@ -114,6 +158,9 @@ func (m *Manager) Restart(ctx context.Context, srv *models.Server) error {
 }
 
 func (m *Manager) RestartLocked(ctx context.Context, srv *models.Server) error {
+	if err := m.opFor(srv.ID).active.Err(); err != nil {
+		return err
+	}
 	if err := m.StopLocked(ctx, srv); err != nil {
 		return err
 	}
@@ -315,7 +362,11 @@ func (m *Manager) RemoveBackendNetwork(ctx context.Context, proxyShortID, backen
 	_ = m.engine.RemoveNetwork(ctx, games.ProxyBackendNetworkName(proxyShortID, backendShortID))
 }
 
-func (m *Manager) startLocked(ctx context.Context, srv *models.Server, recoverData bool) error {
+func (m *Manager) startLocked(ctx context.Context, srv *models.Server, recoverData bool) (result error) {
+	intent := m.opFor(srv.ID).active
+	if err := intent.Err(); err != nil {
+		return err
+	}
 	if ctx == nil {
 		ctx = m.DetachedContext()
 	}
@@ -329,7 +380,19 @@ func (m *Manager) startLocked(ctx context.Context, srv *models.Server, recoverDa
 		rt.mu.Unlock()
 		return errors.New("server is already running or starting")
 	}
+	rt.startIntent = intent
 	rt.mu.Unlock()
+
+	ctx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(intent, cancel)
+	defer cancel()
+	defer stop()
+	defer func() {
+		if intent.Err() != nil {
+			m.updateStatus(srv, rt, "offline")
+			result = context.Canceled
+		}
+	}()
 
 	drv, err := m.games.Get(srv.Game)
 	if err != nil {
@@ -450,6 +513,9 @@ func (m *Manager) startLocked(ctx context.Context, srv *models.Server, recoverDa
 		return err
 	}
 
+	if err := intent.Err(); err != nil {
+		return err
+	}
 	cid, err := m.engine.CreateContainer(ctx, name, srv.ID, *spec)
 	if err != nil {
 		rt.appendLog("[Outpost] Failed to create container: " + err.Error())
@@ -468,7 +534,15 @@ func (m *Manager) startLocked(ctx context.Context, srv *models.Server, recoverDa
 		m.updateStatus(srv, rt, "error")
 		return err
 	}
-	if err := m.engine.StartContainer(ctx, cid); err != nil {
+	// Docker may finish a start even if cancellation races its reply.
+	err = intent.Err()
+	if err == nil {
+		err = m.engine.StartContainer(ctx, cid)
+		if err == nil {
+			err = intent.Err()
+		}
+	}
+	if err != nil {
 		rt.appendLog("[Outpost] Start failed: " + err.Error())
 		m.cleanupFailedStart(rt, cid)
 		m.updateStatus(srv, rt, "error")
@@ -730,7 +804,9 @@ func (m *Manager) attachAndMonitor(ctx context.Context, srv *models.Server, rt *
 			}
 		}()
 	}
-	go m.readAttach(srv, rt, drv, cid, conn, br, gen, exitCh)
+	// The reader outlives the operation and updates its own status snapshot.
+	snapshot := *srv
+	go m.readAttach(&snapshot, rt, drv, cid, conn, br, gen, exitCh)
 	return nil
 }
 
@@ -800,6 +876,7 @@ func (m *Manager) finishAttach(srv *models.Server, rt *serverRuntime, drv games.
 	rt.attachConn = nil
 	rt.lastStats = nil
 	wasStopping := rt.status == "stopping"
+	intent := rt.startIntent
 	rt.mu.Unlock()
 
 	select {
@@ -816,17 +893,19 @@ func (m *Manager) finishAttach(srv *models.Server, rt *serverRuntime, drv games.
 	rt.setPending(nil, nil)
 	m.cancelStarting(rt)
 	m.updateStatus(srv, rt, "offline")
-	if !wasStopping && srv != nil && (srv.AutoStart || srv.RestartPolicy != "") && !m.shutting.Load() {
+	if !wasStopping && intent != nil && intent.Err() == nil && srv != nil && (srv.AutoStart || srv.RestartPolicy != "") && !m.shutting.Load() {
 		srvCopy := *srv
-		go m.autoStartWithBackoff(&srvCopy)
+		go m.autoStartWithBackoff(&srvCopy, intent)
 	}
 }
 
-func (m *Manager) autoStartWithBackoff(srv *models.Server) {
+func (m *Manager) autoStartWithBackoff(srv *models.Server, intent context.Context) {
 	delays := []time.Duration{2 * time.Second, 10 * time.Second, 30 * time.Second}
 	for attempt, delay := range delays {
 		select {
 		case <-m.DetachedContext().Done():
+			return
+		case <-intent.Done():
 			return
 		case <-time.After(delay):
 		}
@@ -838,7 +917,10 @@ func (m *Manager) autoStartWithBackoff(srv *models.Server) {
 			return
 		}
 		done := false
-		lockErr := m.WithServerLock(fresh.ID, func() error {
+		lockErr := m.withStartIntent(fresh.ID, intent, func() error {
+			if intent.Err() != nil {
+				return intent.Err()
+			}
 			st := m.GetStatus(fresh.ID)
 			if st == "running" || st == "starting" || st == "installing" || st == "stopping" {
 				done = true
@@ -1038,6 +1120,9 @@ func (m *Manager) KillLocked(ctx context.Context, srv *models.Server) error {
 	killCtx := ctx
 	if killCtx == nil || killCtx.Err() != nil {
 		killCtx = m.DetachedContext()
+	}
+	if srv.RestartPolicy != "" {
+		_ = m.engine.UpdateContainerRestartPolicy(killCtx, cid, "")
 	}
 	if err := m.engine.KillContainer(killCtx, cid); err != nil && !isContainerNotFound(err) {
 		return err
@@ -1357,12 +1442,16 @@ func (m *Manager) Reconcile(ctx context.Context) {
 	}
 	for i := range servers {
 		s := &servers[i]
+		intent := m.opFor(s.ID).startIntent()
 		rt := m.getOrCreateRuntime(s)
+		rt.mu.Lock()
+		rt.startIntent = intent
+		rt.mu.Unlock()
 		if s.ContainerID == "" {
 			m.updateStatus(s, rt, "offline")
 			if s.AutoStart {
 				srvCopy := *s
-				go m.autoStartWithBackoff(&srvCopy)
+				go m.autoStartWithBackoff(&srvCopy, intent)
 			}
 			continue
 		}
@@ -1388,7 +1477,7 @@ func (m *Manager) Reconcile(ctx context.Context) {
 		m.updateStatus(s, rt, "offline")
 		if s.AutoStart {
 			srvCopy := *s
-			go m.autoStartWithBackoff(&srvCopy)
+			go m.autoStartWithBackoff(&srvCopy, intent)
 		}
 	}
 }

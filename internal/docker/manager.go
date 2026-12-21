@@ -55,6 +55,7 @@ type serverRuntime struct {
 	mu               sync.Mutex
 	serverID         string
 	status           string
+	startIntent      context.Context // retained across reattaches for crash recovery
 	containerID      string
 	logs             []string
 	logBase          uint64
@@ -228,9 +229,33 @@ func (rt *serverRuntime) snapshotPending() *PendingPowerAction {
 	return &v
 }
 
+// Kill invalidates all start requests made before it, even those waiting
+// for mu. Later explicit requests get a fresh cancellation context.
 type serverOp struct {
-	mu      sync.Mutex
-	deleted bool
+	intentMu sync.Mutex
+	intent   context.Context
+	cancel   context.CancelFunc
+	active   context.Context // snapshot for the operation holding mu
+	mu       sync.Mutex
+	deleted  bool
+}
+
+func (op *serverOp) startIntent() context.Context {
+	op.intentMu.Lock()
+	defer op.intentMu.Unlock()
+	if op.intent == nil {
+		op.intent, op.cancel = context.WithCancel(context.Background())
+	}
+	return op.intent
+}
+
+func (op *serverOp) cancelStarts() {
+	op.intentMu.Lock()
+	defer op.intentMu.Unlock()
+	if op.cancel != nil {
+		op.cancel()
+		op.intent, op.cancel = nil, nil
+	}
 }
 
 type Manager struct {
@@ -407,6 +432,7 @@ func (m *Manager) SchedulePower(srv *models.Server, opts SchedulePowerOptions) (
 		return nil, errors.New("delay_seconds must be between 1 and 86400")
 	}
 
+	intent := m.opFor(srv.ID).startIntent()
 	rt := m.getOrCreateRuntime(srv)
 	rt.mu.Lock()
 	status := rt.status
@@ -515,7 +541,7 @@ func (m *Manager) SchedulePower(srv *models.Server, opts SchedulePowerOptions) (
 		}
 		work := m.DetachedContext()
 		if pending.Action == "restart" {
-			_ = m.Restart(work, fresh)
+			_ = m.withStartIntent(fresh.ID, intent, func() error { return m.RestartLocked(work, fresh) })
 		} else {
 			_ = m.Stop(work, fresh)
 		}

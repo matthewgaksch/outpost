@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/matthewgaksch/outpost/internal/config"
@@ -16,6 +17,8 @@ import (
 
 var ErrBackupLocked = errors.New("backup is locked and cannot be deleted")
 var ErrBackupNotReady = errors.New("backup is not ready for download")
+var ErrBackupSuperseded = errors.New("a newer backup superseded this archive during upload")
+var ErrBackupPublishing = errors.New("backup is still being uploaded; try again when it finishes")
 
 // gameRuntime is the Docker control surface backups need. *docker.Manager implements it.
 type gameRuntime interface {
@@ -25,7 +28,6 @@ type gameRuntime interface {
 	ResumeSave(serverID string) error
 	ConsoleMark(serverID string) uint64
 	SendCommand(serverID, cmd string) error
-	WaitForConsoleSince(ctx context.Context, serverID string, mark uint64, substr string, timeout time.Duration) error
 	WaitForConsoleMatch(ctx context.Context, serverID string, mark uint64, match func(string) bool, timeout time.Duration) error
 	DetachedContext() context.Context
 	ContainerRunning(ctx context.Context, srv *models.Server) (bool, error)
@@ -36,14 +38,40 @@ type Manager struct {
 	cfg     *config.Config
 	db      *db.DB
 	runtime gameRuntime
+
+	// publishing holds backups whose archive is finished but which are still
+	// being uploaded without the server lock. They cannot be deleted yet.
+	publishMu  sync.Mutex
+	publishing map[string]chan struct{}
 }
 
 func NewManager(cfg *config.Config, database *db.DB, runtime gameRuntime) *Manager {
 	return &Manager{
-		cfg:     cfg,
-		db:      database,
-		runtime: runtime,
+		cfg:        cfg,
+		db:         database,
+		runtime:    runtime,
+		publishing: make(map[string]chan struct{}),
 	}
+}
+
+func (m *Manager) setPublishing(id string, on bool) {
+	m.publishMu.Lock()
+	defer m.publishMu.Unlock()
+	if m.publishing == nil {
+		m.publishing = make(map[string]chan struct{})
+	}
+	if on {
+		m.publishing[id] = make(chan struct{})
+	} else if done := m.publishing[id]; done != nil {
+		close(done)
+		delete(m.publishing, id)
+	}
+}
+
+func (m *Manager) isPublishing(id string) bool {
+	m.publishMu.Lock()
+	defer m.publishMu.Unlock()
+	return m.publishing[id] != nil
 }
 
 func (m *Manager) loadS3() models.BackupStorageConfig {
@@ -80,9 +108,28 @@ func (m *Manager) remoteS3Config(b *models.Backup) (models.BackupStorageConfig, 
 	return stored, nil
 }
 
+// DeleteAllForServer runs after the runtime has closed the server to new
+// operations and released its lock. Wait outside that lock: a publisher may
+// need it for retention. Read remote keys only after the PUTs have settled.
 func (m *Manager) DeleteAllForServer(ctx context.Context, serverID string) {
 	list, err := m.db.ListBackups(serverID)
 	if err != nil || len(list) == 0 {
+		return
+	}
+	m.publishMu.Lock()
+	var waiting []chan struct{}
+	for _, b := range list {
+		if done := m.publishing[b.ID]; done != nil {
+			waiting = append(waiting, done)
+		}
+	}
+	m.publishMu.Unlock()
+	for _, done := range waiting {
+		<-done
+	}
+	// An upload may have finished between the first query and the map check.
+	list, err = m.db.ListBackups(serverID)
+	if err != nil {
 		return
 	}
 	clients := make(map[string]*S3Client)

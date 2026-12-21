@@ -781,7 +781,7 @@ func TestMinecraftToolsAndScheduledPower(t *testing.T) {
 		"name":        "Bedrock Power",
 		"game":        "minecraft-bedrock",
 		"variant":     "bds",
-		"version":     "latest",
+		"version":     "1.21.80.3", // Keep mock startup independent of the live version lookup.
 		"port":        19132,
 		"memory_mb":   1024,
 		"cpu_limit":   1,
@@ -846,7 +846,7 @@ func TestPublicLandingPage(t *testing.T) {
 		"name":        "Community Realm",
 		"game":        "minecraft-bedrock",
 		"variant":     "bds",
-		"version":     "latest",
+		"version":     "1.21.80.3", // Keep mock startup independent of the live version lookup.
 		"port":        19132,
 		"memory_mb":   1024,
 		"cpu_limit":   1,

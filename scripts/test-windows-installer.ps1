@@ -11,19 +11,33 @@ foreach ($item in @($app,$data,$key,$settings,$startup)) {
     if (Test-Path -LiteralPath $item) { throw "Fixture already exists at $item" }
 }
 function Install-Fixture($version, [switch]$Reject) {
-    $proc = Start-Process "$fixture\$version.exe" -ArgumentList '/S' -Wait -PassThru
     if ($Reject) {
+        $proc = Start-Process "$fixture\$version.exe" -ArgumentList '/S' -Wait -PassThru
         if (!$proc.ExitCode) { throw 'Unexpected silent downgrade' }
         return
     }
-    if ($proc.ExitCode -or (Get-ItemProperty $key).DisplayVersion -ne $version) { throw "Setup failed for $version" }
+    for ($attempt = 1; $attempt -le 3; $attempt++) {
+        $proc = Start-Process "$fixture\$version.exe" -ArgumentList '/S' -Wait -PassThru
+        $installed = (Get-ItemProperty -LiteralPath $key -ErrorAction SilentlyContinue).DisplayVersion
+        if ($proc.ExitCode -eq 0 -and $installed -eq $version) { return }
+        if ($attempt -lt 3) {
+            Write-Warning "Setup attempt $attempt for $version failed (exit=$($proc.ExitCode), installed='$installed'); retrying..."
+            Start-Sleep -Seconds 2
+        } else {
+            throw "Setup failed for $version after $attempt attempts (exit=$($proc.ExitCode), installed='$installed')"
+        }
+    }
 }
 Install-Fixture '1.0.0-preview.3cbd51a'
 Install-Fixture '1.0.0-rc.1'
 Install-Fixture '1.0.0-rc.2'
+Install-Fixture '1.0.0-rc.3'
+Install-Fixture '1.0.0-rc.2' -Reject
+if ((Get-ItemProperty $key).DisplayVersion -ne '1.0.0-rc.3') { throw 'Downgrade changed installed version' }
 Install-Fixture '1.0.0-rc.1' -Reject
 Install-Fixture '1.0.0-preview.3cbd51a' -Reject
 Install-Fixture '1.0.0'
+Install-Fixture '1.0.0-rc.3' -Reject
 Install-Fixture '1.0.0-rc.2' -Reject
 if (!(Test-Path $settings) -or !(Test-Path $startup)) { throw 'Missing shortcuts' }
 Set-ItemProperty $key ShowTray 0

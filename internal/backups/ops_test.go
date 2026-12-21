@@ -98,13 +98,6 @@ func (s *scriptedRuntime) lineMatches(match func(string) bool) bool {
 	return false
 }
 
-func (s *scriptedRuntime) WaitForConsoleSince(_ context.Context, _ string, _ uint64, substr string, _ time.Duration) error {
-	if s.lineMatches(func(line string) bool { return substr != "" && strings.Contains(line, substr) }) {
-		return nil
-	}
-	return fmt.Errorf("timed out waiting for %q", substr)
-}
-
 func (s *scriptedRuntime) WaitForConsoleMatch(_ context.Context, _ string, _ uint64, match func(string) bool, _ time.Duration) error {
 	if s.lineMatches(match) {
 		return nil
@@ -180,9 +173,39 @@ func TestTerrariaSaveCompleteIgnoresSavingPrefix(t *testing.T) {
 			t.Fatalf("line %q is the start of a save", line)
 		}
 	}
-	for _, line := range []string{"Validating world save", "Validating world save: 100%", "World saved."} {
+	for _, line := range []string{"Validating world save", "Validating world save: 100%", "World saved.", "Saving world data: 100%\rValidating world save: 5%"} {
 		if !terrariaSaveComplete(line) {
 			t.Fatalf("line %q should count as a finished save", line)
+		}
+	}
+	for _, line := range []string{"<Steve> World saved.", "<Steve> Validating world save", "* Steve World saved"} {
+		if terrariaSaveComplete(line) {
+			t.Fatalf("chat line %q must not count as a finished save", line)
+		}
+	}
+}
+
+func TestMinecraftJavaSaveAckIgnoresChat(t *testing.T) {
+	for _, line := range []string{
+		"Saved the game",
+		"[12:00:00] [Server thread/INFO]: Saved the game",
+		"[12:00:00 INFO]: Saved the game",
+		"\x1b[0m[12:00:00 INFO]: Saved the game\x1b[0m",
+	} {
+		if !minecraftJavaSaveComplete(line) {
+			t.Fatalf("server line %q should acknowledge the save", line)
+		}
+	}
+	for _, line := range []string{
+		"[12:00:00] [Server thread/INFO]: <Steve> Saved the game",
+		"[12:00:00 INFO]: [Not Secure] <Steve> Saved the game",
+		"[12:00:00] [Server thread/INFO]: <Steve> ]: Saved the game",
+		"[12:00:00] [Server thread/INFO]: [Steve] Saved the game",
+		"[12:00:00] [Server thread/INFO]: * Steve Saved the game",
+		"[12:00:00] [Server thread/INFO]: Saving the game (this may take a moment!)",
+	} {
+		if minecraftJavaSaveComplete(line) {
+			t.Fatalf("line %q must not acknowledge the save", line)
 		}
 	}
 }
@@ -878,5 +901,217 @@ func TestRestoreAbortsWhileNamedContainerRuns(t *testing.T) {
 	info, err := eng.InspectContainer(context.Background(), "outpost-"+srv.ID)
 	if err != nil || info == nil || !info.Running {
 		t.Fatalf("named container should still be running: %+v %v", info, err)
+	}
+}
+
+// The S3 upload runs after the server lock is released, and the backup
+// cannot be deleted until the upload has finished.
+func TestS3UploadRunsWithoutServerLock(t *testing.T) {
+	_, database, srv, rt, mgr := newScriptedStack(t, "terraria", "offline")
+	var once sync.Once
+	s3Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut {
+			once.Do(func() {
+				rt.mu.Lock()
+				locked := rt.locked
+				rt.mu.Unlock()
+				if locked {
+					t.Error("S3 upload ran with the server lock held")
+				}
+				list, err := database.ListBackups(srv.ID)
+				if err != nil || len(list) != 1 {
+					t.Errorf("backup rows during upload: %+v %v", list, err)
+					return
+				}
+				if err := mgr.Delete(context.Background(), srv.ID, list[0].ID); !errors.Is(err, ErrBackupPublishing) {
+					t.Errorf("delete during upload = %v, want ErrBackupPublishing", err)
+				}
+			})
+			_, _ = io.Copy(io.Discard, r.Body)
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer s3Srv.Close()
+	if err := SaveS3Config(database, models.BackupStorageConfig{
+		Enabled: true, Endpoint: s3Srv.URL, Region: "auto", Bucket: "mybucket",
+		AccessKey: "AKIA", SecretKey: "secret", KeepLocal: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	b, err := mgr.Create(context.Background(), srv, "upload", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b.Status != "ready" || b.Storage != "both" {
+		t.Fatalf("backup after upload = %+v", b)
+	}
+	if mgr.isPublishing(b.ID) {
+		t.Fatal("backup still marked as uploading after Create returned")
+	}
+	if err := mgr.Delete(context.Background(), srv.ID, b.ID); err != nil {
+		t.Fatalf("delete after upload: %v", err)
+	}
+}
+
+// Hold the first PUT so a newer archive can finish or the server can be deleted.
+func TestPublishingOverlap(t *testing.T) {
+	for _, deleting := range []bool{false, true} {
+		t.Run(map[bool]string{true: "delete", false: "retention"}[deleting], func(t *testing.T) {
+			_, database, srv, _, mgr := newScriptedStack(t, "terraria", "offline")
+			srv.MaxBackups = 1
+			started, release, removed := make(chan struct{}), make(chan struct{}), make(chan string, 2)
+			var first sync.Once
+			endpoint := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.Method {
+				case http.MethodPut:
+					_, _ = io.Copy(io.Discard, r.Body)
+					hold := false
+					first.Do(func() { hold = true; close(started) })
+					if hold {
+						<-release
+					}
+				case http.MethodDelete:
+					removed <- r.URL.Path
+				}
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer endpoint.Close()
+			unblock := sync.OnceFunc(func() { close(release) })
+			defer unblock()
+			if err := SaveS3Config(database, models.BackupStorageConfig{Enabled: true, Endpoint: endpoint.URL, Region: "auto", Bucket: "test", AccessKey: "test", SecretKey: "test", KeepLocal: true}); err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan error, 1)
+			go func() { _, err := mgr.Create(context.Background(), srv, "old", ""); done <- err }()
+			select {
+			case <-started:
+			case err := <-done:
+				t.Fatalf("PUT did not start: %v", err)
+			case <-time.After(5 * time.Second):
+				t.Fatal("PUT timeout")
+			}
+			if deleting {
+				cleaned := make(chan struct{})
+				go func() { mgr.DeleteAllForServer(context.Background(), srv.ID); close(cleaned) }()
+				select {
+				case <-cleaned:
+					t.Error("cleanup returned before the upload finished")
+				case <-time.After(100 * time.Millisecond):
+				}
+				unblock()
+				if err := <-done; err != nil {
+					t.Fatal(err)
+				}
+				<-cleaned
+				select {
+				case <-removed:
+				default:
+					t.Error("remote archive left behind")
+				}
+				return
+			}
+			newest, err := mgr.Create(context.Background(), srv, "new", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			unblock()
+			oldErr := <-done
+			if !errors.Is(oldErr, ErrBackupSuperseded) {
+				t.Fatalf("old backup: %v", oldErr)
+			}
+			rows, err := database.ListBackups(srv.ID)
+			if err != nil || len(rows) != 1 || rows[0].ID != newest.ID {
+				t.Fatalf("expected only newest backup %s, got %v (old result %v, list %v)", newest.ID, rows, oldErr, err)
+			}
+		})
+	}
+}
+
+func TestBedrockSaveMessages(t *testing.T) {
+	for _, tc := range []struct {
+		line  string
+		valid bool
+	}{
+		{"[2026-12-18 12:00:00:001 INFO] <Alex> Data saved", false},
+		{"<Alex> Files are now ready to be copied.", false},
+		{"Data saved partially", false},
+		{"Data saved. Files are now ready to be copied.", true},
+		{"[2026-12-18 12:00:00:001 INFO] Data saved. Files are now ready to be copied.", true},
+		{"Files are now ready to be copied.", true},
+	} {
+		t.Run(tc.line, func(t *testing.T) {
+			if got := bedrockSaveComplete(tc.line); got != tc.valid {
+				t.Fatalf("save acknowledgement = %v, want %v", got, tc.valid)
+			}
+		})
+	}
+}
+
+func TestOnlineVelocityBackup(t *testing.T) {
+	cfg, _, srv, rt, mgr := newScriptedStack(t, "velocity", "running")
+	dir := cfg.ServerDataDir(srv.ID)
+	for _, name := range []string{"velocity.toml", "forwarding.secret", "server.jar", "plugins/test/config.yml", "logs/latest.log"} {
+		path := filepath.Join(dir, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(name), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	b, err := mgr.Create(context.Background(), srv, "live", "scheduled")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b.Status != "ready" || b.SHA256 == "" || rt.stops != 0 || len(rt.commands) > 0 || !strings.Contains(b.Notes, "logs") {
+		t.Fatalf("unexpected live backup: %+v", b)
+	}
+	dest := t.TempDir()
+	if err := extractBackupArchive(b.FilePath, dest, maxRestoreBytes); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"velocity.toml", "forwarding.secret", "server.jar", "plugins/test/config.yml"} {
+		if got, err := os.ReadFile(filepath.Join(dest, name)); err != nil || string(got) != name {
+			t.Fatalf("missing or damaged %s: %v", name, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(dest, "logs/latest.log")); !os.IsNotExist(err) {
+		t.Fatal("included active logs")
+	}
+}
+
+func TestOnlineVelocityMissingConfigFailsClosed(t *testing.T) {
+	_, database, srv, rt, mgr := newScriptedStack(t, "velocity", "running")
+	if _, err := mgr.Create(context.Background(), srv, "live", ""); err == nil || !strings.Contains(err.Error(), "velocity.toml") {
+		t.Fatalf("missing config: %v", err)
+	}
+	if backupStatus(t, database, srv.ID) != "failed" || rt.stops != 0 || len(rt.commands) != 0 {
+		t.Fatal("unsafe live backup")
+	}
+}
+
+func TestVelocitySnapshotRejectsChangedFiles(t *testing.T) {
+	root, err := os.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	const name = "velocity.toml"
+	if err := root.WriteFile(name, []byte("original"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	info, err := root.Stat(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot := velocitySnapshot{root: root, files: make(map[string]os.FileInfo)}
+	if err := snapshot.copyFile(io.Discard, name, info); err != nil {
+		t.Fatal(err)
+	}
+	if err := root.WriteFile(name, []byte("changed during backup"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := snapshot.verify(context.Background()); err == nil {
+		t.Fatal("accepted a modified configuration")
 	}
 }
