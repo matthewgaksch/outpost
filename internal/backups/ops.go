@@ -2,6 +2,7 @@ package backups
 
 import (
 	"archive/tar"
+	"bytes"
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
@@ -42,7 +43,7 @@ func (w *budgetWriter) Write(p []byte) (int, error) {
 // Test seams. Production leaves these at the defaults.
 var (
 	openTimeout           = 2 * time.Second
-	openRegularFile       = openWithTimeout
+	openRegularFile       = openFileWithTimeout
 	removeLocalArchive    = os.Remove
 	beforeBackupRowDelete func(string)
 )
@@ -238,7 +239,14 @@ func (m *Manager) archiveBody(ctx context.Context, srv *models.Server, name, not
 	// Write the gzip aside and rename it into place only after it is closed,
 	// so a download of the final path cannot observe a partial archive.
 	partial := archivePath + ".partial"
-	size, sum, skipped, err := archiveServerDir(ctx, serverDir, partial, running && srv.Game == "velocity", maxRestoreBytes)
+	mode := offlineArchive
+	if running {
+		mode = liveArchive
+		if srv.Game == "velocity" {
+			mode = liveVelocityArchive
+		}
+	}
+	size, sum, skipped, err := archiveServerDir(ctx, serverDir, partial, mode, maxRestoreBytes)
 	if err != nil {
 		return fail(err)
 	}
@@ -282,6 +290,7 @@ func (m *Manager) archiveBody(ctx context.Context, srv *models.Server, name, not
 func (m *Manager) publishBody(ctx context.Context, srv *models.Server, b *models.Backup, withLock func(func() error) error) (*models.Backup, error) {
 	defer m.setPublishing(b.ID, false)
 	archivePath, size, sum := b.FilePath, b.SizeBytes, b.SHA256
+	defer releaseArchive(archivePath)
 	prune := func() error {
 		return withLock(func() error {
 			// Ready rows are ordered by creation, not PUT completion. Allow
@@ -312,6 +321,7 @@ func (m *Manager) publishBody(ctx context.Context, srv *models.Server, b *models
 		_ = m.db.UpdateBackupResult(b.ID, "failed", 0, "")
 		return nil, oerr
 	}
+	adviseStream(af)
 	uerr := cli.PutObject(ctx, remoteKey, af, size, sum)
 	_ = af.Close()
 	if uerr != nil {
@@ -744,14 +754,15 @@ func skippedSymlinksNote(paths []string) string {
 // not archived: a game or mod may create them, and following one could copy
 // data from outside the server. They are returned so the backup can record
 // what was left out, instead of failing the whole backup.
-func archiveServerDir(ctx context.Context, srcDir, destArchive string, liveVelocity bool, maxBytes int64) (int64, string, []string, error) {
+func archiveServerDir(ctx context.Context, srcDir, destArchive string, mode archiveMode, maxBytes int64) (int64, string, []string, error) {
+	root, err := os.OpenRoot(srcDir)
+	if err != nil {
+		return 0, "", nil, err
+	}
+	defer root.Close()
+	var buf bytes.Buffer
 	var live *velocitySnapshot
-	if liveVelocity {
-		root, err := os.OpenRoot(srcDir)
-		if err != nil {
-			return 0, "", nil, err
-		}
-		defer root.Close()
+	if mode == liveVelocityArchive {
 		live = &velocitySnapshot{root: root, files: make(map[string]os.FileInfo)}
 	}
 	var skipped []string
@@ -800,30 +811,21 @@ func archiveServerDir(ctx context.Context, srcDir, destArchive string, liveVeloc
 		if info.Size() > remaining {
 			return errors.New("backup exceeds restore payload limit")
 		}
-		if live != nil {
-			remaining -= info.Size()
-			if err := tw.WriteHeader(hdr); err != nil {
-				return err
+		if mode == liveArchive {
+			if err := snapshotLive(ctx, tw, hdr, root, rel, info, destArchive+".snap", remaining, &buf); err != nil {
+				return fmt.Errorf("reading %s: %w", p, err)
 			}
-			return live.copyFile(tw, rel, info)
+			remaining -= hdr.Size
+			return nil
 		}
-		snap, size, serr := snapshotRegular(p, destArchive+".snap", remaining)
-		if serr != nil {
-			return fmt.Errorf("reading %s: %w", p, serr)
-		}
-		defer os.Remove(snap)
-		remaining -= size
-		hdr.Size = size
+		remaining -= info.Size()
 		if err := tw.WriteHeader(hdr); err != nil {
 			return err
 		}
-		sf, err := os.Open(snap)
-		if err != nil {
-			return err
+		if live != nil {
+			live.files[filepath.ToSlash(rel)] = info
 		}
-		_, copyErr := io.Copy(tw, sf)
-		_ = sf.Close()
-		return copyErr
+		return copyStable(ctx, tw, root, rel, info)
 	})
 
 	if err == nil && live != nil {
@@ -850,35 +852,6 @@ func archiveServerDir(ctx context.Context, srcDir, destArchive string, liveVeloc
 		return 0, "", nil, err
 	}
 	return stat.Size(), hex.EncodeToString(hasher.Sum(nil)), skipped, nil
-}
-
-func snapshotRegular(path, scratch string, remaining int64) (string, int64, error) {
-	in, err := openRegularFile(path, openTimeout)
-	if err != nil {
-		return "", 0, err
-	}
-	defer in.Close()
-	tmp, err := os.OpenFile(scratch, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
-	if err != nil {
-		return "", 0, err
-	}
-	n, copyErr := io.Copy(tmp, io.LimitReader(in, remaining+1))
-	if n > remaining {
-		copyErr = errors.New("backup exceeds restore payload limit")
-	}
-	syncErr := tmp.Sync()
-	closeErr := tmp.Close()
-	if copyErr != nil || syncErr != nil || closeErr != nil {
-		_ = os.Remove(tmp.Name())
-		if copyErr != nil {
-			return "", 0, copyErr
-		}
-		if syncErr != nil {
-			return "", 0, syncErr
-		}
-		return "", 0, closeErr
-	}
-	return tmp.Name(), n, nil
 }
 
 func openWithTimeout(path string, timeout time.Duration) (*os.File, error) {
