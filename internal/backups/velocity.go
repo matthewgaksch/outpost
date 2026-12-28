@@ -3,10 +3,8 @@ package backups
 import (
 	"context"
 	"fmt"
-	"io"
 	"io/fs"
 	"os"
-	"path/filepath"
 )
 
 // Velocity has no world save barrier. Keep the full restorable tree except
@@ -14,25 +12,6 @@ import (
 type velocitySnapshot struct {
 	root  *os.Root
 	files map[string]os.FileInfo
-}
-
-func (v *velocitySnapshot) copyFile(dst io.Writer, rel string, info os.FileInfo) error {
-	f, err := openFileWithTimeout(v.root.Open, rel, openTimeout)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	opened, err := f.Stat()
-	if err != nil {
-		return err
-	}
-	if !os.SameFile(info, opened) || !opened.Mode().IsRegular() {
-		return fmt.Errorf("Velocity file changed before copy: %s", rel)
-	}
-	v.files[filepath.ToSlash(rel)] = info
-	// Bound reads even when a plugin continually appends to a file.
-	_, err = io.CopyN(dst, f, info.Size())
-	return err
 }
 
 func (v *velocitySnapshot) verify(ctx context.Context) error {

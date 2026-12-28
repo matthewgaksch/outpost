@@ -319,9 +319,9 @@ func TestSaveHoldLastsThroughArchive(t *testing.T) {
 			_, _, srv, rt, mgr := newScriptedStack(t, tc.game, "running")
 			rt.lines = []string{tc.ack}
 			prev := openRegularFile
-			openRegularFile = func(path string, timeout time.Duration) (*os.File, error) {
+			openRegularFile = func(open func(string) (*os.File, error), path string, timeout time.Duration) (*os.File, error) {
 				rt.holdDuring(t, path)
-				return prev(path, timeout)
+				return prev(open, path, timeout)
 			}
 			t.Cleanup(func() { openRegularFile = prev })
 
@@ -366,7 +366,7 @@ func TestResumeOnArchivePanic(t *testing.T) {
 	_, _, srv, rt, mgr := newScriptedStack(t, "minecraft-java", "running")
 	rt.lines = []string{"Saved the game"}
 	prev := openRegularFile
-	openRegularFile = func(path string, timeout time.Duration) (*os.File, error) {
+	openRegularFile = func(open func(string) (*os.File, error), path string, timeout time.Duration) (*os.File, error) {
 		rt.holdDuring(t, path)
 		panic("archive panic")
 	}
@@ -391,7 +391,7 @@ func TestCancelledArchiveStillResumes(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	prev := openRegularFile
-	openRegularFile = func(path string, timeout time.Duration) (*os.File, error) {
+	openRegularFile = func(open func(string) (*os.File, error), path string, timeout time.Duration) (*os.File, error) {
 		rt.holdDuring(t, path)
 		cancel()
 		return nil, context.Canceled
@@ -484,7 +484,7 @@ func TestSymlinkSkippedAndNotedInBackup(t *testing.T) {
 func TestTimedOutFileFailsBackup(t *testing.T) {
 	_, database, srv, _, mgr := newScriptedStack(t, "terraria", "offline")
 	prev := openRegularFile
-	openRegularFile = func(path string, timeout time.Duration) (*os.File, error) {
+	openRegularFile = func(open func(string) (*os.File, error), path string, timeout time.Duration) (*os.File, error) {
 		return nil, fmt.Errorf("timed out opening %s", path)
 	}
 	t.Cleanup(func() { openRegularFile = prev })
@@ -1106,7 +1106,8 @@ func TestVelocitySnapshotRejectsChangedFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	snapshot := velocitySnapshot{root: root, files: make(map[string]os.FileInfo)}
-	if err := snapshot.copyFile(io.Discard, name, info); err != nil {
+	snapshot.files[name] = info
+	if err := copyStable(t.Context(), io.Discard, root, name, info); err != nil {
 		t.Fatal(err)
 	}
 	if err := root.WriteFile(name, []byte("changed during backup"), 0600); err != nil {
@@ -1163,7 +1164,7 @@ func TestArchiveBudgets(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(src, "data"), make([]byte, tc.size), 0600); err != nil {
 			t.Fatal(err)
 		}
-		_, _, _, err := archiveServerDir(t.Context(), src, dest, false, tc.limit)
+		_, _, _, err := archiveServerDir(t.Context(), src, dest, offlineArchive, tc.limit)
 		if tc.want != "" {
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("want %s, got %v", tc.want, err)
