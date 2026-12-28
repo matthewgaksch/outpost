@@ -4,6 +4,29 @@ A lightweight, self-hosted game server panel built as a single static binary (or
 
 The [website and documentation](https://outpost.gaksch.net) are maintained separately and are not part of this repository. The management panel and self-hosted server pages are built from `web/`.
 
+## Separating public pages from administration
+
+The panel has authority over Docker. Limit its existing listener and SFTP
+to trusted operators. Set `OUTPOST_LOCAL_DOCKER_ONLY=true` to require an
+absolute Unix socket path. The repository Compose service enables this
+guard. Existing installations retain their current transport unless opted in.
+
+An optional `OUTPOST_PUBLIC_LISTEN` address starts a second HTTP listener
+for public landing pages, their assets and existing public page actions only.
+Use a separate origin behind HTTPS and forward only to this listener. Bind
+to loopback when the proxy runs on the same host. In containers publish a
+separate port only to the trusted proxy. Leave the setting unset to disable it.
+This is an HTTP routing boundary within one process. It does not sandbox the
+panel or reduce its Docker daemon privileges. Moving privileged operations to
+a separate service would require a policy for allowed images, mounts, networks
+and lifecycle operations. A generic Docker endpoint proxy alone cannot enforce
+those constraints.
+
+Settings shows aggregate security activity to administrators. Session counts
+reflect recent requests, not token validity. The binary checksum describes
+the latest native in-panel verification attempt since startup. External
+installer signatures and release availability checks are separate.
+
 ## Supported Games
 
 - **Minecraft: Java Edition**: Paper, Purpur, Vanilla, Fabric, and Forge (automatic Temurin Java 8/17/21/25 selection including Minecraft 26.1+, visual `server.properties` editing, MOTD Designer & preview, 64×64 Server Icon editor, and Whitelist/OP/Bans tools).

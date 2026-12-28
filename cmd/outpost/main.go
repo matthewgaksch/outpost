@@ -78,6 +78,22 @@ func main() {
 	}
 
 	apiSrv := api.NewServer(cfg, database, reg, runtimeMgr, backupMgr, schedSvc, updaterSvc, uiFS)
+	if sftpSrv != nil {
+		apiSrv.SetSFTPActivity(sftpSrv.Activity)
+	}
+	var public *http.Server
+	if cfg.PublicListen != "" {
+		ln, err := net.Listen("tcp", cfg.PublicListen)
+		if err != nil {
+			log.Fatalf("public listener: %v", err)
+		}
+		public = &http.Server{Handler: apiSrv.PublicHandler(), ReadHeaderTimeout: 15 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 64 << 10}
+		go func() {
+			if err := public.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				log.Fatalf("public listener: %v", err)
+			}
+		}()
+	}
 	httpSrv := &http.Server{
 		Addr:              cfg.Listen,
 		Handler:           apiSrv.Handler(),
@@ -95,7 +111,7 @@ func main() {
 			fmt.Printf("  SFTP:       %s\n", cfg.SFTPListen)
 		}
 		fmt.Printf("  Data Dir:   %s\n", cfg.DataDir)
-		fmt.Printf("  Docker:     %s\n\n", cfg.DockerHost)
+		fmt.Printf("  Local Docker socket: %t\n\n", config.LocalDockerSocket(cfg.DockerHost))
 
 		if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Fatalf("http server error: %v", err)
@@ -110,6 +126,9 @@ func main() {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
+	if public != nil {
+		_ = public.Shutdown(ctx)
+	}
 	_ = httpSrv.Shutdown(ctx)
 	schedSvc.Stop()
 	updaterSvc.Stop()

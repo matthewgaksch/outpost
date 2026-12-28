@@ -258,6 +258,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	failAuth := func() {
+		s.activity.failure(time.Now())
 		s.loginLimiter.RecordFailure(ipKey)
 		if login != "" {
 			s.loginLimiter.RecordFailure(acctKey)
@@ -288,6 +289,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		if step, ok := auth.VerifyTOTP(totpSecret, code, now); ok {
 			accepted, aerr := s.db.AcceptTOTPStep(u.ID, step)
 			if aerr != nil || !accepted {
+				s.activity.failure(time.Now())
 				s.loginLimiter.RecordFailure(ipKey)
 				s.loginLimiter.RecordFailure(acctKey)
 				writeError(w, http.StatusUnauthorized, "invalid 2FA code")
@@ -298,6 +300,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 			_ = json.Unmarshal([]byte(u.TOTPRecoveryJSON), &hashes)
 			rem, matched := auth.ConsumeRecoveryCode(hashes, code, s.cfg.JWTSecret)
 			if !matched {
+				s.activity.failure(time.Now())
 				s.loginLimiter.RecordFailure(ipKey)
 				s.loginLimiter.RecordFailure(acctKey)
 				writeError(w, http.StatusUnauthorized, "invalid 2FA code")
@@ -306,6 +309,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 			b, _ := json.Marshal(rem)
 			ok, uerr := s.db.ConsumeRecoveryJSON(u.ID, u.TOTPRecoveryJSON, string(b))
 			if uerr != nil || !ok {
+				s.activity.failure(time.Now())
 				s.loginLimiter.RecordFailure(ipKey)
 				s.loginLimiter.RecordFailure(acctKey)
 				writeError(w, http.StatusUnauthorized, "invalid 2FA code")
@@ -345,6 +349,7 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	// only the browser cookie. API keys are revoked by deleting the key.
 	if token := requestToken(r); token != "" && !strings.HasPrefix(token, "opk_") {
 		if claims, err := auth.ParseToken(s.cfg.JWTSecret, token); err == nil && claims.ID != "" && claims.ExpiresAt != nil {
+			s.activity.forget(claims.ID)
 			if err := s.db.RevokeSession(claims.ID, claims.UserID, claims.ExpiresAt.Time); err != nil {
 				writeError(w, http.StatusInternalServerError, "failed to sign out session")
 				return

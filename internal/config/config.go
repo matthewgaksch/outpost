@@ -32,21 +32,23 @@ func DisplayVersion() string {
 }
 
 type Config struct {
-	Listen         string
-	DataDir        string
-	HostDataDir    string
-	DataVolume     string
-	DockerHost     string
-	SFTPEnabled    bool
-	SFTPListen     string
-	SFTPHost       string
-	PublicHost     string
-	TrustedProxies string
-	ContainerUID   string
-	ContainerGID   string
-	ReleaseRepo    string
-	JWTSecret      []byte
-	ShowVersion    bool
+	Listen          string
+	PublicListen    string
+	LocalDockerOnly bool
+	DataDir         string
+	HostDataDir     string
+	DataVolume      string
+	DockerHost      string
+	SFTPEnabled     bool
+	SFTPListen      string
+	SFTPHost        string
+	PublicHost      string
+	TrustedProxies  string
+	ContainerUID    string
+	ContainerGID    string
+	ReleaseRepo     string
+	JWTSecret       []byte
+	ShowVersion     bool
 
 	trustedCIDRs    []*net.IPNet
 	trustAllProxies bool
@@ -54,19 +56,21 @@ type Config struct {
 
 func Load(args []string) (*Config, error) {
 	cfg := &Config{
-		Listen:         envOrDefault("OUTPOST_LISTEN", "127.0.0.1:8080"),
-		DataDir:        envOrDefault("OUTPOST_DATA_DIR", "./data"),
-		HostDataDir:    os.Getenv("OUTPOST_HOST_DATA_DIR"),
-		DataVolume:     strings.TrimSpace(os.Getenv("OUTPOST_DATA_VOLUME")),
-		DockerHost:     os.Getenv("OUTPOST_DOCKER_HOST"),
-		SFTPEnabled:    envBoolOrDefault("OUTPOST_SFTP_ENABLED", true),
-		SFTPListen:     envOrDefault("OUTPOST_SFTP_LISTEN", "127.0.0.1:2022"),
-		SFTPHost:       os.Getenv("OUTPOST_SFTP_HOST"),
-		PublicHost:     os.Getenv("OUTPOST_PUBLIC_HOST"),
-		TrustedProxies: os.Getenv("OUTPOST_TRUSTED_PROXIES"),
-		ContainerUID:   os.Getenv("OUTPOST_CONTAINER_UID"),
-		ContainerGID:   os.Getenv("OUTPOST_CONTAINER_GID"),
-		ReleaseRepo:    envOrDefault("OUTPOST_RELEASE_REPO", "matthewgaksch/outpost"),
+		PublicListen:    strings.TrimSpace(os.Getenv("OUTPOST_PUBLIC_LISTEN")),
+		LocalDockerOnly: envBoolOrDefault("OUTPOST_LOCAL_DOCKER_ONLY", false),
+		Listen:          envOrDefault("OUTPOST_LISTEN", "127.0.0.1:8080"),
+		DataDir:         envOrDefault("OUTPOST_DATA_DIR", "./data"),
+		HostDataDir:     os.Getenv("OUTPOST_HOST_DATA_DIR"),
+		DataVolume:      strings.TrimSpace(os.Getenv("OUTPOST_DATA_VOLUME")),
+		DockerHost:      os.Getenv("OUTPOST_DOCKER_HOST"),
+		SFTPEnabled:     envBoolOrDefault("OUTPOST_SFTP_ENABLED", true),
+		SFTPListen:      envOrDefault("OUTPOST_SFTP_LISTEN", "127.0.0.1:2022"),
+		SFTPHost:        os.Getenv("OUTPOST_SFTP_HOST"),
+		PublicHost:      os.Getenv("OUTPOST_PUBLIC_HOST"),
+		TrustedProxies:  os.Getenv("OUTPOST_TRUSTED_PROXIES"),
+		ContainerUID:    os.Getenv("OUTPOST_CONTAINER_UID"),
+		ContainerGID:    os.Getenv("OUTPOST_CONTAINER_GID"),
+		ReleaseRepo:     envOrDefault("OUTPOST_RELEASE_REPO", "matthewgaksch/outpost"),
 	}
 
 	fs := flag.NewFlagSet("outpost", flag.ContinueOnError)
@@ -111,6 +115,15 @@ func Load(args []string) (*Config, error) {
 		cfg.DockerHost = detectDockerHost()
 	}
 
+	if cfg.LocalDockerOnly && !LocalDockerSocket(cfg.DockerHost) {
+		return nil, fmt.Errorf("local Docker policy requires an absolute Unix socket path")
+	}
+	if cfg.PublicListen != "" {
+		host, port, err := net.SplitHostPort(cfg.PublicListen)
+		if err != nil || host == "" || port == "" || cfg.PublicListen == cfg.Listen {
+			return nil, fmt.Errorf("public listener requires a separate explicit host and port")
+		}
+	}
 	for _, sub := range []struct {
 		name string
 		perm os.FileMode
@@ -309,4 +322,8 @@ func envBoolOrDefault(key string, def bool) bool {
 		return def
 	}
 	return v == "1" || v == "true" || v == "yes" || v == "on"
+}
+
+func LocalDockerSocket(host string) bool {
+	return strings.HasPrefix(strings.TrimPrefix(host, "unix://"), "/")
 }

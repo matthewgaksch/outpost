@@ -220,6 +220,55 @@ export function UsersPage({ currentUser, notify }: { currentUser: User; notify: 
   );
 }
 
+function SecurityOverview() {
+  const [data, setData] = useState<Awaited<ReturnType<typeof api.securityOverview>> | null>(null);
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout>;
+    const refresh = async () => {
+      try {
+        if (document.hidden) return;
+        const result = await api.securityOverview();
+        if (!cancelled) { setData(result); setFailed(false); }
+      } catch {
+        if (!cancelled) setFailed(true);
+      } finally {
+        if (!cancelled) timer = setTimeout(refresh, 30000);
+      }
+    };
+    void refresh();
+    return () => { cancelled = true; clearTimeout(timer); };
+  }, []);
+  const rows = data ? [
+    ['Docker connection', data.local_socket ? 'Local socket' : 'Network'],
+    ['Local socket required', data.local_required ? 'Yes' : 'No'],
+    ['Separate public listener', data.public_listener ? 'Enabled' : 'Off'],
+    ['Failed sign-ins · 15 min', data.failed],
+    ['Sessions seen · 5 min', data.sessions],
+    ['Connected consoles', data.consoles],
+    ['API key requests', data.api_calls],
+    ['SFTP connections', data.sftp_active == null ? 'Off' : `${data.sftp_active} active · ${data.sftp_total} total`],
+    ['Account and access changes · 24 h', data.access_changes ?? 'Unavailable'],
+    ['Last binary checksum', data.checksum],
+  ] : [];
+  return (
+    <section className="bg-[#18181b] border border-white/[0.08] rounded-2xl p-4 sm:p-6">
+      <h3 className="text-sm font-semibold text-white">Security overview</h3>
+      <p className="mt-1 mb-4 text-xs text-neutral-400">Activity counts start at panel startup unless a time window is shown. Up to 4,096 recent sessions are counted.</p>
+      {failed ? <p role="alert">Security overview unavailable</p> : !data ? <p>Loading…</p> :
+        <dl className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 text-xs">
+          {rows.map(([label, value]) => (
+            <div key={label} className="rounded-xl bg-[#222226] p-3">
+              <dt className="text-neutral-400">{label}</dt>
+              <dd className="mt-1 tabular-nums text-white">{value}</dd>
+            </div>
+          ))}
+        </dl>}
+    </section>
+  );
+}
+
 export function SettingsPage({
   systemInfo,
   user,
@@ -859,6 +908,8 @@ export function SettingsPage({
           </div>
         </div>
       </div>
+
+      {user.role === 'admin' && <SecurityOverview />}
 
       {/* Admin Backup Storage (S3 / Cloudflare R2) */}
       {user.role === 'admin' && (

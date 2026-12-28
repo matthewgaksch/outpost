@@ -45,6 +45,7 @@ type Server struct {
 	publicStartLimiter *auth.RateLimiter
 	publicStartMu      sync.Mutex
 	publicLastStart    map[string]time.Time
+	activity           securityActivity
 	setupMu            sync.Mutex
 	usersMu            sync.Mutex // serializes role changes and deletions that affect the admin count
 	portsMu            sync.Mutex
@@ -249,6 +250,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/servers/{id}/schedules/{sid}/run", s.requireAuth(s.handleRunSchedule))
 	s.mux.HandleFunc("GET /api/servers/{id}/schedules/{sid}/runs", s.requireAuth(s.handleListScheduleRuns))
 
+	s.mux.HandleFunc("GET /api/system/security", s.requireAdmin(s.securityOverview))
 	// Sub-users
 	s.mux.HandleFunc("GET /api/servers/{id}/subusers", s.requireAuth(s.handleListSubusers))
 	s.mux.HandleFunc("POST /api/servers/{id}/subusers", s.requireAuth(s.handleAddSubuser))
@@ -338,6 +340,7 @@ func (s *Server) authenticateRequestSession(r *http.Request) (*models.User, []st
 		if len(ak.Scopes) == 0 || len(scopes) == 0 {
 			return nil, nil, "", "", errors.New("API key has no valid scopes")
 		}
+		s.activity.apiCalls.Add(1)
 		go func(id string) { _ = s.db.TouchAPIKeyLastUsed(id) }(ak.ID)
 		return u, scopes, ak.ID, "", nil
 	}
@@ -366,6 +369,7 @@ func (s *Server) authenticateRequestSession(r *http.Request) (*models.User, []st
 			return nil, nil, "", "", errors.New("session signed out")
 		}
 	}
+	s.activity.seen(claims.ID, time.Now())
 	return u, nil, "", claims.ID, nil
 }
 

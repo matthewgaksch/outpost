@@ -213,6 +213,12 @@ try {
     await clickCopy();
     await until(() => text('Could not copy the address.'), 'clipboard denial feedback');
   });
+  await check('Administrator can review aggregate security activity', async () => {
+    await nav('/settings');
+    await until(() => text('Security overview'), 'security section');
+    await until(() => text('Sessions seen'), 'activity counts');
+    assert(await text('Local socket'));
+  });
   await check('Java Players and Minecraft tools load on demand', async () => {
     const java = await api('/api/servers', {name:'Browser Java '+tag,game:'minecraft-java',
       variant:'paper',version:'26.3',accept_eula:true,start_now:false}, 201, token);
