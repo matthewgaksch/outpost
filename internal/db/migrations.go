@@ -144,6 +144,9 @@ func (d *DB) Migrate() error {
 		`CREATE INDEX IF NOT EXISTS idx_ssh_keys_user ON ssh_keys(user_id);`,
 		`CREATE INDEX IF NOT EXISTS idx_api_keys_user ON api_keys(user_id);`,
 		`CREATE INDEX IF NOT EXISTS idx_api_keys_hash ON api_keys(key_hash);`,
+		`CREATE INDEX IF NOT EXISTS idx_audit_time ON audit_logs(created_at DESC,id DESC);`,
+		`CREATE INDEX IF NOT EXISTS idx_run_finished ON schedule_runs(finished_at) WHERE finished_at IS NOT NULL;`,
+		`CREATE INDEX IF NOT EXISTS idx_permissions_user ON server_permissions(user_id,server_id);`,
 		`CREATE INDEX IF NOT EXISTS idx_audit_logs_server ON audit_logs(server_id, created_at DESC);`,
 		`CREATE TABLE IF NOT EXISTS server_public_pages (
 			server_id TEXT PRIMARY KEY,

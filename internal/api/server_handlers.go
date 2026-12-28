@@ -50,6 +50,11 @@ func (s *Server) toServerView(u *models.User, srv models.Server) ServerView {
 }
 
 func (s *Server) toServerViewWithProxyName(u *models.User, srv models.Server, proxyName string) ServerView {
+	perms, _ := auth.EffectivePermissions(s.db, u, &srv)
+	return s.renderServerView(srv, proxyName, perms, s.restartReason(srv.ID))
+}
+
+func (s *Server) renderServerView(srv models.Server, proxyName string, perms []string, restart string) ServerView {
 	if s.runtime != nil {
 		srv.Status = s.runtime.GetStatus(srv.ID)
 	}
@@ -61,7 +66,6 @@ func (s *Server) toServerViewWithProxyName(u *models.User, srv models.Server, pr
 	if s.runtime != nil {
 		pendingPower = s.runtime.GetPendingPower(srv.ID)
 	}
-	perms, _ := auth.EffectivePermissions(s.db, u, &srv)
 	diskBytes := s.getCachedDiskSize(srv.ID)
 	return ServerView{
 		Server:        srv,
@@ -70,7 +74,7 @@ func (s *Server) toServerViewWithProxyName(u *models.User, srv models.Server, pr
 		DiskBytes:     diskBytes,
 		Permissions:   perms,
 		PendingPower:  pendingPower,
-		RestartReason: s.restartReason(srv.ID),
+		RestartReason: restart,
 	}
 }
 
@@ -130,6 +134,19 @@ func (s *Server) handleListServers(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	pending, err := s.db.ListRestartPending()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "cannot list pending restarts")
+		return
+	}
+	var grants map[string][]string
+	if u.Role != models.RoleAdmin {
+		grants, err = s.db.ListUserGrants(u.ID)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "cannot list server permissions")
+			return
+		}
+	}
 	proxyNames := make(map[string]string, len(list))
 	for _, srv := range list {
 		proxyNames[srv.ID] = srv.Name
@@ -140,16 +157,29 @@ func (s *Server) handleListServers(w http.ResponseWriter, r *http.Request) {
 	}
 	views := make([]ServerView, 0, len(list))
 	for _, srv := range list {
-		proxyName := ""
-		if srv.ProxyID != "" {
-			if pName, ok := proxyNames[srv.ProxyID]; ok {
-				proxyName = pName
-			} else if proxy, err := s.db.GetServer(srv.ProxyID); err == nil && proxy != nil {
+		proxyName := proxyNames[srv.ProxyID]
+		if _, ok := proxyNames[srv.ProxyID]; !ok && srv.ProxyID != "" {
+			if proxy, err := s.db.GetServer(srv.ProxyID); err == nil && proxy != nil {
 				proxyName = proxy.Name
-				proxyNames[srv.ProxyID] = proxyName
+			}
+			proxyNames[srv.ProxyID] = proxyName
+		}
+		perms := auth.AllPermissions
+		if u.Role != models.RoleAdmin && srv.OwnerID != u.ID {
+			raw, ok := grants[srv.ID]
+			if !ok {
+				continue
+			}
+			perms = auth.SanitizePermissions(raw)
+		}
+		restart := ""
+		if mark, ok := pending[srv.ID]; ok {
+			restart = mark.Reason
+			if restart == "" {
+				restart = "Configuration changed"
 			}
 		}
-		view := s.toServerViewWithProxyName(u, srv, proxyName)
+		view := s.renderServerView(srv, proxyName, perms, restart)
 		if coverageErr == nil && slices.Contains(view.Permissions, auth.PermBackups) {
 			hasBackup := ready[srv.ID]
 			view.HasReadyBackup = &hasBackup

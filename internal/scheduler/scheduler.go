@@ -99,6 +99,7 @@ func (s *Service) Start() error {
 			_ = s.SyncSchedule(&list[i])
 		}
 	}
+	s.scheduleRetention()
 	s.cron.Start()
 	return nil
 }
