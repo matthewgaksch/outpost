@@ -195,7 +195,7 @@ export function DashboardPage({
                     </span>
                     <span className="inline-flex items-center gap-1 whitespace-nowrap">
                       <HardDrive className="w-3.5 h-3.5 text-neutral-500 shrink-0" />
-                      {srv.stats ? formatBytes(srv.stats.memory_bytes) : `${srv.memory_mb} MB`}
+                      {srv.stats ? `Working set ${formatBytes(srv.stats.memory_bytes)}` : `${srv.memory_mb} MB`}
                     </span>
                   </div>
 
@@ -219,6 +219,13 @@ export function DashboardPage({
                     </span>
                   </div>
                 </div>
+                {srv.stats?.memory_charged_bytes != null && (
+                  <div className="flex flex-wrap gap-x-3 gap-y-1 text-xs text-neutral-400 tabular-nums">
+                    {srv.stats.memory_anon_bytes != null && <span>Anon {formatBytes(srv.stats.memory_anon_bytes)}</span>}
+                    {srv.stats.memory_file_bytes != null && <span>Cache {formatBytes(srv.stats.memory_file_bytes)}</span>}
+                    <span>Charged {formatBytes(srv.stats.memory_charged_bytes)}</span>
+                  </div>
+                )}
               </div>
             );
           })}

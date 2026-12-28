@@ -46,12 +46,16 @@ type containerMount struct {
 }
 
 type ContainerStats struct {
-	CPUPercent  float64   `json:"cpu_percent"`
-	MemoryBytes uint64    `json:"memory_bytes"`
-	MemoryLimit uint64    `json:"memory_limit"`
-	NetRxBytes  uint64    `json:"net_rx_bytes"`
-	NetTxBytes  uint64    `json:"net_tx_bytes"`
-	Timestamp   time.Time `json:"timestamp"`
+	CPUPercent    float64   `json:"cpu_percent"`
+	MemoryBytes   uint64    `json:"memory_bytes"`
+	MemoryCharged uint64    `json:"memory_charged_bytes"`
+	MemoryAnon    *uint64   `json:"memory_anon_bytes,omitempty"`
+	MemoryFile    *uint64   `json:"memory_file_bytes,omitempty"`
+	MemorySwap    *uint64   `json:"memory_swap_bytes,omitempty"`
+	MemoryLimit   uint64    `json:"memory_limit"`
+	NetRxBytes    uint64    `json:"net_rx_bytes"`
+	NetTxBytes    uint64    `json:"net_tx_bytes"`
+	Timestamp     time.Time `json:"timestamp"`
 }
 
 type Engine interface {
@@ -818,12 +822,9 @@ type dockerRawStats struct {
 		SystemCPUUsage uint64 `json:"system_cpu_usage"`
 	} `json:"precpu_stats"`
 	MemoryStats struct {
-		Usage uint64 `json:"usage"`
-		Limit uint64 `json:"limit"`
-		Stats struct {
-			InactiveFile uint64 `json:"inactive_file"`
-			Cache        uint64 `json:"cache"`
-		} `json:"stats"`
+		Usage uint64            `json:"usage"`
+		Limit uint64            `json:"limit"`
+		Stats map[string]uint64 `json:"stats"`
 	} `json:"memory_stats"`
 	Networks map[string]struct {
 		RxBytes uint64 `json:"rx_bytes"`
@@ -848,11 +849,19 @@ func computeStats(raw *dockerRawStats) ContainerStats {
 		cpuPct = (cpuDelta / sysDelta) * float64(cpus) * 100.0
 	}
 
+	// Prefer hierarchical v1 counters. Missing fields and measured zeros
+	// have different meanings, especially for swap on cgroup v2.
+	counter := func(keys ...string) *uint64 {
+		for _, key := range keys {
+			if v, ok := raw.MemoryStats.Stats[key]; ok {
+				return &v
+			}
+		}
+		return nil
+	}
 	memUsed := raw.MemoryStats.Usage
-	if raw.MemoryStats.Stats.InactiveFile > 0 && memUsed > raw.MemoryStats.Stats.InactiveFile {
-		memUsed -= raw.MemoryStats.Stats.InactiveFile
-	} else if raw.MemoryStats.Stats.Cache > 0 && memUsed > raw.MemoryStats.Stats.Cache {
-		memUsed -= raw.MemoryStats.Stats.Cache
+	if inactive := counter("total_inactive_file", "inactive_file", "total_cache", "cache"); inactive != nil && *inactive <= memUsed {
+		memUsed -= *inactive
 	}
 
 	var rx, tx uint64
@@ -862,11 +871,15 @@ func computeStats(raw *dockerRawStats) ContainerStats {
 	}
 
 	return ContainerStats{
-		CPUPercent:  cpuPct,
-		MemoryBytes: memUsed,
-		MemoryLimit: raw.MemoryStats.Limit,
-		NetRxBytes:  rx,
-		NetTxBytes:  tx,
-		Timestamp:   time.Now().UTC(),
+		CPUPercent:    cpuPct,
+		MemoryBytes:   memUsed,
+		MemoryCharged: raw.MemoryStats.Usage,
+		MemoryAnon:    counter("anon", "total_rss", "rss"),
+		MemoryFile:    counter("file", "total_cache", "cache"),
+		MemorySwap:    counter("total_swap", "swap"),
+		MemoryLimit:   raw.MemoryStats.Limit,
+		NetRxBytes:    rx,
+		NetTxBytes:    tx,
+		Timestamp:     time.Now().UTC(),
 	}
 }
