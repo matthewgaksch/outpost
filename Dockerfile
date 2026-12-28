@@ -6,7 +6,7 @@ RUN pnpm install --frozen-lockfile
 COPY web/ ./
 RUN pnpm run build
 
-FROM --platform=$BUILDPLATFORM golang:1.27.4-alpine AS go-builder
+FROM --platform=$BUILDPLATFORM golang:1.27.5-alpine AS go-builder
 ARG TARGETOS
 ARG TARGETARCH
 ARG VERSION=1.0.0-rc.4
