@@ -224,6 +224,7 @@ export interface Server {
   created_at: string;
   stats?: ContainerStats;
   disk_bytes: number;
+  disk_pending?: boolean;
   has_ready_backup?: boolean;
   permissions: string[];
   pending_power?: PendingPowerAction | null;

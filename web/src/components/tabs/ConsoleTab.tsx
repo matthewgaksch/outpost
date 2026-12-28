@@ -397,7 +397,7 @@ export function ConsoleTab({
             </div>
             <div className="bg-[#222226] rounded-lg p-2.5 border border-white/[0.05]">
               <div className="text-[10px] text-neutral-500 uppercase">Disk</div>
-              <div className="font-medium text-neutral-200 mt-0.5">{formatBytes(server.disk_bytes)}</div>
+              <div className="font-medium text-neutral-200 mt-0.5">{server.disk_pending && !server.disk_bytes ? 'Calculating…' : formatBytes(server.disk_bytes)}</div>
             </div>
           </div>
           {server.extra_ports && server.extra_ports.length > 0 && (

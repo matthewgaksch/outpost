@@ -34,6 +34,7 @@ type ServerView struct {
 	// after the server next starts (Velocity routes, links, cross-play).
 	RestartReason string                     `json:"restart_reason,omitempty"`
 	Stats         *docker.ContainerStats     `json:"stats,omitempty"`
+	DiskPending   bool                       `json:"disk_pending,omitempty"`
 	DiskBytes     int64                      `json:"disk_bytes"`
 	Permissions   []string                   `json:"permissions"`
 	PendingPower  *docker.PendingPowerAction `json:"pending_power,omitempty"`
@@ -46,7 +47,9 @@ func (s *Server) toServerView(u *models.User, srv models.Server) ServerView {
 			proxyName = proxy.Name
 		}
 	}
-	return s.toServerViewWithProxyName(u, srv, proxyName)
+	view := s.toServerViewWithProxyName(u, srv, proxyName)
+	view.DiskBytes, view.DiskPending = s.diskUsage(srv.ID)
+	return view
 }
 
 func (s *Server) toServerViewWithProxyName(u *models.User, srv models.Server, proxyName string) ServerView {
@@ -153,6 +156,9 @@ func (s *Server) handleListServers(w http.ResponseWriter, r *http.Request) {
 		if coverageErr == nil && slices.Contains(view.Permissions, auth.PermBackups) {
 			hasBackup := ready[srv.ID]
 			view.HasReadyBackup = &hasBackup
+		}
+		if r.URL.Query().Get("summary") != "1" {
+			view.DiskBytes, view.DiskPending = s.diskUsage(srv.ID)
 		}
 		views = append(views, view)
 	}

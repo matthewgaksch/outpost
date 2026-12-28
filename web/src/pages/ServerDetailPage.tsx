@@ -102,6 +102,23 @@ export function ServerDetailPage({
   }, [serverId, loadAttempt]);
 
   useEffect(() => {
+    if (!server || server.id !== serverId || tab !== 'console') return;
+    let stopped = false;
+    let busy = false;
+    const timer = window.setInterval(async () => {
+      if (document.hidden || busy) return;
+      busy = true;
+      try {
+        const fresh = await api.getServer(serverId);
+        if (!stopped) setServer(prev => prev && prev.id === serverId ? {
+          ...prev, disk_pending: fresh.disk_pending, disk_bytes: fresh.disk_bytes,
+        } : prev);
+      } catch { /* Retry on the next interval. */ } finally { busy = false; }
+    }, server.disk_pending ? 1500 : 61000);
+    return () => { stopped = true; window.clearInterval(timer); };
+  }, [server, serverId, tab]);
+
+  useEffect(() => {
     if (!server || server.id !== serverId) return;
     const allowed = allowedTabIds(server);
     if (allowed.length === 0 || allowed.includes(tab)) return;
