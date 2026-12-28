@@ -259,11 +259,38 @@ func (op *serverOp) cancelStarts() {
 	}
 }
 
+// WatchStatus coalesces status changes without subscribing to console output.
+// The caller transfers ownership of ids and must unregister when disconnected.
+func (m *Manager) WatchStatus(ids map[string]bool) (<-chan struct{}, func()) {
+	ch := make(chan struct{}, 1)
+	m.watchMu.Lock()
+	if m.watchers == nil {
+		m.watchers = make(map[chan struct{}]map[string]bool)
+	}
+	m.watchers[ch] = ids
+	m.watchMu.Unlock()
+	return ch, func() { m.watchMu.Lock(); delete(m.watchers, ch); m.watchMu.Unlock() }
+}
+func (m *Manager) notifyStatus(id string) {
+	m.watchMu.Lock()
+	defer m.watchMu.Unlock()
+	for ch, ids := range m.watchers {
+		if ids[id] {
+			select {
+			case ch <- struct{}{}:
+			default:
+			}
+		}
+	}
+}
+
 type Manager struct {
-	cfg    *config.Config
-	db     *db.DB
-	engine Engine
-	games  *games.Registry
+	watchMu  sync.Mutex
+	watchers map[chan struct{}]map[string]bool
+	cfg      *config.Config
+	db       *db.DB
+	engine   Engine
+	games    *games.Registry
 
 	mu         sync.RWMutex
 	runtimes   map[string]*serverRuntime

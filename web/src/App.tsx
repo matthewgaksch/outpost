@@ -114,8 +114,11 @@ export function App() {
     return () => window.removeEventListener('keydown', onKey);
   }, [mobileNavOpen]);
 
+  const workspace = useRef({ busy: false, queued: false, catalog: false, systemAt: 0 });
   const clearSession = useCallback(() => {
     sessionEpoch.current += 1;
+    workspace.current = { busy: false, queued: false, catalog: false, systemAt: 0 };
+    setGames([]);
     setUser(null);
     setServers([]);
     setServersError('');
@@ -124,19 +127,33 @@ export function App() {
   }, []);
 
   const loadWorkspace = useCallback(async () => {
-    const epoch = sessionEpoch.current;
-    try {
-      const [srvs, gms, sys] = await Promise.all([api.listServers(), api.listGames(), api.systemInfo()]);
-      if (epoch !== sessionEpoch.current) return;
-      setServers(srvs || []);
-      setGames(gms.games || []);
-      setSystemInfo(sys);
-      setServersError('');
-    } catch (e: unknown) {
-      if (epoch !== sessionEpoch.current) return;
-      if (e instanceof ApiError && e.status === 401) return;
-      setServersError(e instanceof Error && e.message ? e.message : 'Failed to load servers');
-    }
+    if (document.hidden) return;
+    const state = workspace.current;
+    if (state.busy) { state.queued = true; return; }
+    state.busy = true;
+    do {
+      state.queued = false;
+      try {
+        const results = await Promise.allSettled([
+          api.listServers(),
+          state.catalog ? null : api.listGames(),
+          Date.now() - state.systemAt >= 30000 ? api.systemInfo() : null,
+        ]);
+        if (state !== workspace.current) return;
+        const [servers, games, info] = results;
+        if (servers.status === 'rejected') throw servers.reason;
+        const gms = games.status === 'fulfilled' && games.value;
+        const sys = info.status === 'fulfilled' && info.value;
+        setServers(servers.value);
+        if (gms) { setGames(gms.games); state.catalog = true; }
+        if (sys) { setSystemInfo(sys); state.systemAt = Date.now(); }
+        setServersError('');
+      } catch (e: unknown) {
+        if (state !== workspace.current || (e instanceof ApiError && e.status === 401)) return;
+        setServersError(e instanceof Error ? e.message : 'Failed to load servers');
+      }
+    } while (state.queued && !document.hidden);
+    state.busy = false;
   }, []);
 
   useEffect(() => {
@@ -201,7 +218,7 @@ export function App() {
   useEffect(() => {
     if (!user || view.name === 'public') return;
     const epoch = sessionEpoch.current;
-    loadWorkspace();
+    workspace.current.systemAt = 0;
     if (user.role === 'admin') {
       api
         .checkSystemUpdate()
@@ -213,8 +230,24 @@ export function App() {
     } else {
       setUpdateAvailable(false);
     }
-    const id = setInterval(loadWorkspace, 8000);
-    return () => clearInterval(id);
+    let events: EventSource | undefined;
+    const resume = () => {
+      events?.close();
+      if (document.hidden) return;
+      if (view.name === 'dashboard' && typeof EventSource !== 'undefined') {
+        events = new EventSource('/api/workspace/events');
+        events.onmessage = () => void loadWorkspace();
+      }
+      void loadWorkspace();
+    };
+    resume();
+    document.addEventListener('visibilitychange', resume);
+    const id = setInterval(loadWorkspace, 30000);
+    return () => {
+      events?.close();
+      document.removeEventListener('visibilitychange', resume);
+      clearInterval(id);
+    };
   }, [user?.id, user?.role, view.name, loadWorkspace]);
 
   const handleLogout = async () => {

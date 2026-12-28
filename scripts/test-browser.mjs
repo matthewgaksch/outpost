@@ -178,6 +178,16 @@ try {
   await check('Dashboard warns when the server has no successful backups', async () => {
     await until(() => text('No successful backups available'), 'backup warning');
   });
+  await check('Dashboard resumes with a lightweight listing and a cached catalog', async () => {
+    const count = path => page.events.filter(e => e.method === 'Network.requestWillBeSent' &&
+      e.params.request.url === base + path).length;
+    const before = count('/api/servers?summary=1');
+    const catalog = count('/api/games');
+    assert(before > 0 && catalog > 0);
+    await evalUI("document.dispatchEvent(new Event('visibilitychange'))");
+    await until(() => count('/api/servers?summary=1') > before, 'summary refresh');
+    assert.equal(count('/api/games'), catalog);
+  });
   await nav('/servers/' + server.id);
   await check('Authenticated console reconnect after closing the real WebSocket', async () => {
     await until(() => evalUI('window.auditSockets?.some(ws => ws.readyState === 1)'), 'open console socket');
@@ -237,9 +247,10 @@ try {
   });
   await check('Real API 401 clears an authenticated browser session', async () => {
     await api('/api/users/' + user.id, { password:fixture+'-replaced' }, 200, token, 'PUT');
-    await until(() => text('Sign In'), 'sign-in form after session invalidation', 11000);
+    await evalUI("document.dispatchEvent(new Event('visibilitychange'))");
+    await until(() => text('Sign In'), 'sign-in form after session invalidation' , 11000);
     assert(page.events.some(event => event.method === 'Network.responseReceived' &&
-      event.params.response.status === 401 && event.params.response.url === base + '/api/servers'));
+      event.params.response.status === 401 && event.params.response.url === base + '/api/servers?summary=1'));
   });
 } finally {
   for (const outcome of outcomes) console.log(outcome);

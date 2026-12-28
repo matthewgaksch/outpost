@@ -1572,6 +1572,7 @@ func (m *Manager) updateStatus(srv *models.Server, rt *serverRuntime, status str
 	}
 	if srv != nil {
 		_ = m.db.UpdateServerState(srv.ID, status, cid)
+		m.notifyStatus(srv.ID)
 		if status == "running" && srv.Game == "velocity" && srv.GeyserPort != 0 {
 			go m.syncProxyFloodgateKeys(srv.ID)
 		}

@@ -163,7 +163,7 @@ export const api = {
   deleteUser: (id: string) => request<{ ok: boolean }>(`/api/users/${id}`, { method: 'DELETE' }),
 
   // Servers
-  listServers: () => request<Server[]>('/api/servers'),
+  listServers: () => request<Server[]>('/api/servers?summary=1'),
   getServer: (id: string) => request<Server>(`/api/servers/${id}`),
   createServer: (body: {
     name: string;

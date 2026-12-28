@@ -21,7 +21,6 @@ import (
 	"github.com/matthewgaksch/outpost/internal/config"
 	"github.com/matthewgaksch/outpost/internal/db"
 	"github.com/matthewgaksch/outpost/internal/docker"
-	"github.com/matthewgaksch/outpost/internal/files"
 	"github.com/matthewgaksch/outpost/internal/games"
 	"github.com/matthewgaksch/outpost/internal/models"
 	"github.com/matthewgaksch/outpost/internal/scheduler"
@@ -29,8 +28,9 @@ import (
 )
 
 type diskSizeEntry struct {
-	bytes     int64
-	expiresAt time.Time
+	scanning, invalidated bool
+	bytes                 int64
+	expiresAt             time.Time
 }
 
 type Server struct {
@@ -52,6 +52,7 @@ type Server struct {
 	setupMu            sync.Mutex
 	usersMu            sync.Mutex // serializes role changes and deletions that affect the admin count
 	portsMu            sync.Mutex
+	scanSlots          chan struct{}
 	diskMu             sync.Mutex
 	diskCache          map[string]diskSizeEntry
 }
@@ -79,6 +80,7 @@ func NewServer(
 		loginLimiter:       auth.NewRateLimiter(10, 5*time.Minute),
 		publicStartLimiter: auth.NewRateLimiter(10, 5*time.Minute),
 		publicLastStart:    make(map[string]time.Time),
+		scanSlots:          make(chan struct{}, 2),
 		diskCache:          make(map[string]diskSizeEntry),
 	}
 	s.registerRoutes()
@@ -178,6 +180,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("DELETE /api/users/{id}", s.requireAdmin(s.handleDeleteUser))
 
 	// Servers
+	s.mux.HandleFunc("GET /api/workspace/events", s.requireAuth(s.workspaceEvents))
 	s.mux.HandleFunc("GET /api/servers", s.requireAuth(s.handleListServers))
 	s.mux.HandleFunc("POST /api/servers", s.requireAdmin(s.handleCreateServer))
 	s.mux.HandleFunc("GET /api/servers/{id}", s.requireAuth(s.handleGetServer))
@@ -580,29 +583,21 @@ func (s *Server) csrfOriginMiddleware(next http.Handler) http.Handler {
 	})
 }
 
+// Summary responses only read existing values. They never schedule a walk.
 func (s *Server) getCachedDiskSize(serverID string) int64 {
-	now := time.Now()
 	s.diskMu.Lock()
-	if ent, ok := s.diskCache[serverID]; ok && now.Before(ent.expiresAt) {
-		s.diskMu.Unlock()
-		return ent.bytes
-	}
-	s.diskMu.Unlock()
-
-	sz := files.DirSize(s.cfg.ServerDataDir(serverID))
-	s.diskMu.Lock()
-	s.diskCache[serverID] = diskSizeEntry{
-		bytes:     sz,
-		expiresAt: time.Now().Add(60 * time.Second),
-	}
-	s.diskMu.Unlock()
-	return sz
+	defer s.diskMu.Unlock()
+	return s.diskCache[serverID].bytes
 }
 
-func (s *Server) invalidateDiskCache(serverID string) {
+func (s *Server) invalidateDiskCache(id string) {
 	s.diskMu.Lock()
-	delete(s.diskCache, serverID)
-	s.diskMu.Unlock()
+	defer s.diskMu.Unlock()
+	if e, ok := s.diskCache[id]; ok {
+		e.expiresAt = time.Time{}
+		e.invalidated = e.scanning
+		s.diskCache[id] = e
+	}
 }
 
 // Completed operations must not be retried just because their audit write
