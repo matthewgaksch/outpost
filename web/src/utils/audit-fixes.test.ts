@@ -4,7 +4,7 @@ import { ApiError, api, setUnauthorizedHandler } from '../api.ts';
 import { copyText } from './clipboard.ts';
 import { appendUniqueById } from './lists.ts';
 import { encodeServerPropertiesMotd } from './motd.ts';
-import { clampCpuLimit, clampMemoryMB } from './resources.ts';
+import { clampCpuLimit, clampMemoryMB, memoryRows } from './resources.ts';
 import { httpsUrl } from './https.ts';
 import { isAllowlistedSoftwareVersion } from './versions.ts';
 
@@ -103,4 +103,16 @@ test('a session 401 logs out and a credential 401 does not', async () => {
     setUnauthorizedHandler(null);
     globalThis.fetch = originalFetch;
   }
+});
+
+test('memory breakdown distinguishes absent counters from zero and keeps the actual limit', () => {
+  const rows = memoryRows({
+    cpu_percent: 0, net_rx_bytes: 0, net_tx_bytes: 0, timestamp: '',
+    memory_bytes: 80, memory_anon_bytes: 0, memory_file_bytes: 90,
+    memory_charged_bytes: 100, memory_limit: 500,
+  });
+  assert.deepEqual(rows, [
+    ['Anonymous RAM', 0], ['File cache', 90], ['Charged RAM', 100],
+    ['Swap', undefined], ['Memory limit', 500],
+  ]);
 });

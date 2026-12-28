@@ -306,3 +306,44 @@ func TestStopUnlessStoppedClearsRestartPolicyBeforeGracefulStop(t *testing.T) {
 		t.Fatalf("expected outpost-proxy-shortun network to be removed")
 	}
 }
+
+func TestMemoryAccounting(t *testing.T) {
+	for _, tc := range []struct {
+		name, stats      string
+		working          uint64
+		anon, file, swap int64
+	}{
+		{"v2", `{"anon":12,"file":80,"inactive_file":30,"swapcached":5}`, 70, 12, 80, -1},
+		{"v1 hierarchy", `{"total_rss":40,"rss":1,"cache":3,"total_cache":50,"total_swap":0,"total_inactive_file":20,"inactive_file":2}`, 80, 40, 50, 0},
+		{"zero inactive", `{"inactive_file":0,"cache":65,"swap":4}`, 100, -1, 65, 4},
+		{"legacy", `{"cache":20}`, 80, -1, 20, -1},
+		{"all inactive", `{"inactive_file":100}`, 0, -1, -1, -1},
+		{"invalid", `{"inactive_file":110}`, 100, -1, -1, -1},
+		{"missing", `{}`, 100, -1, -1, -1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var raw dockerRawStats
+			if err := json.Unmarshal([]byte(`{"memory_stats":{"usage":100,"limit":500,"stats":`+tc.stats+`}}`), &raw); err != nil {
+				t.Fatal(err)
+			}
+			got := computeStats(&raw)
+			if got.MemoryBytes != tc.working || got.MemoryLimit != 500 || got.MemoryCharged != 100 {
+				t.Fatalf("unexpected memory: %+v", got)
+			}
+			data, err := json.Marshal(got)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var wire map[string]any
+			if err = json.Unmarshal(data, &wire); err != nil {
+				t.Fatal(err)
+			}
+			for key, want := range map[string]int64{"memory_anon_bytes": tc.anon, "memory_file_bytes": tc.file, "memory_swap_bytes": tc.swap} {
+				v, ok := wire[key]
+				if ok != (want >= 0) || ok && v != float64(want) {
+					t.Errorf("%s=%v want %d", key, v, want)
+				}
+			}
+		})
+	}
+}
