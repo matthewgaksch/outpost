@@ -6,11 +6,13 @@ import (
 	"errors"
 	"io"
 	"io/fs"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"path"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -32,6 +34,7 @@ type diskSizeEntry struct {
 }
 
 type Server struct {
+	auditFailures      atomic.Uint64
 	cfg                *config.Config
 	db                 *db.DB
 	games              *games.Registry
@@ -596,18 +599,32 @@ func (s *Server) invalidateDiskCache(serverID string) {
 	s.diskMu.Unlock()
 }
 
-func (s *Server) recordAudit(u *models.User, serverID, action, details string) {
+// Completed operations must not be retried just because their audit write
+// failed. Account changes additionally require an intent before mutation.
+func (s *Server) recordAudit(u *models.User, serverID, action, details string) bool {
 	uid := ""
 	if u != nil {
 		uid = u.ID
 	}
-	_ = s.db.AddAuditLog(&models.AuditLog{
+	// Omit free-form commands, storage configuration and credential labels.
+	switch action {
+	case "server.mc_player", "system.backup_storage", "api_key.create", "ssh_key.add", "file.pull", "auth.login":
+		details = "[redacted]"
+	}
+	err := s.db.AddAuditLog(&models.AuditLog{
 		ID:       uuid.NewString(),
 		UserID:   uid,
 		ServerID: serverID,
 		Action:   action,
 		Details:  details,
 	})
+	if err != nil {
+		count := s.auditFailures.Add(1)
+		// Database errors may include private details. Never log the payload.
+		slog.Error("audit write failed", "action", action, "failures_since_start", count)
+		return false
+	}
+	return true
 }
 
 func (s *Server) handleSPA() http.Handler {

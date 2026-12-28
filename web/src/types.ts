@@ -65,6 +65,7 @@ export interface SystemInfo {
   docker_version?: string;
   docker_os?: string;
   docker_arch?: string;
+  audit_write_failures?: number;
   sftp_enabled: boolean;
   sftp_host: string;
   sftp_port: number;
