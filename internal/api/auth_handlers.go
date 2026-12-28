@@ -111,6 +111,7 @@ func (s *Server) handleSystemInfo(w http.ResponseWriter, r *http.Request) {
 	}
 	if hasAdminAccess(r) {
 		hostname, _ := os.Hostname()
+		resp["audit_write_failures"] = s.auditFailures.Load()
 		resp["hostname"] = hostname
 		resp["commit"] = config.Commit
 		resp["install_mode"] = config.DetectInstallMode()
@@ -552,6 +553,10 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 		u.PasswordHash = hash
 		u.TokenVersion++
 	}
+	if !s.recordAudit(userFromCtx(r.Context()), "", "user.update_requested", u.ID+" role="+string(u.Role)) {
+		writeError(w, http.StatusServiceUnavailable, "Cannot record account change. No changes applied.")
+		return
+	}
 	if err := s.db.UpdateUser(u); err != nil {
 		writeError(w, http.StatusConflict, err.Error())
 		return
@@ -587,6 +592,10 @@ func (s *Server) handleDeleteUser(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "cannot remove the last administrator")
 			return
 		}
+	}
+	if !s.recordAudit(current, "", "user.delete_requested", id) {
+		writeError(w, http.StatusServiceUnavailable, "Cannot record account deletion. No changes applied.")
+		return
 	}
 	if err := s.db.DeleteUser(id); err != nil {
 		if errors.Is(err, db.ErrNotFound) {

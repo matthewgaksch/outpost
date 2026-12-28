@@ -538,6 +538,8 @@ export function SettingsPage({
                 k: 'Memory',
                 v: systemInfo.host_memory_bytes ? formatBytes(systemInfo.host_memory_bytes) : 'Unavailable',
               },
+              { k: 'Audit writes since startup', v: systemInfo.audit_write_failures == null ? 'Unknown' :
+                systemInfo.audit_write_failures ? `${systemInfo.audit_write_failures} failed · Check panel logs` : 'No failures' },
               { k: 'Docker Socket', v: systemInfo.docker_host || '' },
               {
                 k: 'Docker Status',
