@@ -163,6 +163,12 @@ try {
     await page.send('Input.dispatchMouseEvent',{type:'mousePressed',button:'left',clickCount:1,...point});
     await page.send('Input.dispatchMouseEvent',{type:'mouseReleased',button:'left',clickCount:1,...point});
   }
+  await check('Browser policy is report-only alongside enforced framing rules', async () => {
+    const response = await fetch(base + '/');
+    assert.match(response.headers.get('content-security-policy'), /frame-ancestors 'none'/);
+    assert.match(response.headers.get('content-security-policy-report-only'), /script-src 'self'/);
+    await response.body.cancel();
+  });
   await nav('/');
   await check('Browser sign-in with a real backend session cookie', async () => {
     await signIn('auditadmin');

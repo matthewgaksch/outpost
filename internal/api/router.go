@@ -39,6 +39,7 @@ type Server struct {
 	backups            *backups.Manager
 	scheduler          *scheduler.Service
 	updater            *updater.Service
+	csp                cspMonitor
 	uiFS               fs.FS
 	mux                *http.ServeMux
 	loginLimiter       *auth.RateLimiter
@@ -133,6 +134,8 @@ func (b *deadlineBody) Close() error {
 }
 
 func (s *Server) registerRoutes() {
+	s.mux.HandleFunc("POST /api/system/csp-report", s.csp.receive)
+	s.mux.HandleFunc("GET /api/system/csp-summary", s.requireAdmin(s.csp.summary))
 	// Health & System
 	s.mux.HandleFunc("GET /api/system/health", s.handleHealth)
 	s.mux.HandleFunc("GET /api/system/info", s.requireAuth(s.handleSystemInfo))
@@ -491,6 +494,9 @@ func securityHeadersMiddleware(next http.Handler) http.Handler {
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		w.Header().Set("Content-Security-Policy", "base-uri 'self'; object-src 'none'; frame-ancestors 'none'; form-action 'self'")
+		if !strings.HasPrefix(r.URL.Path, "/api/") && !strings.HasPrefix(r.URL.Path, "/ws/") {
+			w.Header().Set("Content-Security-Policy-Report-Only", browserPolicy)
+		}
 		w.Header().Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
 		if strings.HasPrefix(r.URL.Path, "/api/") {
 			w.Header().Set("Cache-Control", "no-store")
