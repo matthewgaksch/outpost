@@ -38,6 +38,8 @@ func (s *Server) handleServerWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer conn.Close()
+	s.activity.consoles.Add(1)
+	defer s.activity.consoles.Add(-1)
 	const wsReadWait = 70 * time.Second
 	conn.SetReadLimit(64 * 1024)
 	_ = conn.SetReadDeadline(time.Now().Add(wsReadWait))

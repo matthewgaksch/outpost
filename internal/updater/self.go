@@ -202,7 +202,14 @@ func (s *Service) ApplySelfUpdate(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("download binary: %w", err)
 	}
 	defer os.Remove(binPath)
-	if err := verifyChecksumText(string(checksumBytes), assetName, binSum); err != nil {
+	err = verifyChecksumText(string(checksumBytes), assetName, binSum)
+	s.selfMu.Lock()
+	s.lastChecksum = "Matched"
+	if err != nil {
+		s.lastChecksum = "Mismatch"
+	}
+	s.selfMu.Unlock()
+	if err != nil {
 		return "", err
 	}
 
@@ -583,4 +590,14 @@ func copyFile(src, dst string, mode os.FileMode) error {
 		return err
 	}
 	return os.Rename(tmp, dst)
+}
+
+// LastChecksumStatus describes binary verification, not release discovery.
+func (s *Service) LastChecksumStatus() string {
+	s.selfMu.Lock()
+	defer s.selfMu.Unlock()
+	if s.lastChecksum == "" {
+		return "Not checked"
+	}
+	return s.lastChecksum
 }

@@ -26,6 +26,7 @@ type Service struct {
 	stopCh chan struct{}
 	once   sync.Once
 
+	lastChecksum   string
 	selfMu         sync.Mutex
 	applyMu        sync.Mutex
 	selfCache      *SelfUpdateInfo

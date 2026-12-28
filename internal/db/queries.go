@@ -1606,3 +1606,10 @@ func (d *DB) ClearSaveResume(serverID, cid string) error {
 	_, err := d.sql.Exec("DELETE FROM pending_save_resume WHERE server_id=? AND container_id=?", serverID, cid)
 	return err
 }
+
+// RecentAccessChanges counts completed account and server access events.
+func (d *DB) RecentAccessChanges(since time.Time) (int, error) {
+	var n int
+	err := d.sql.QueryRow(`SELECT count(*) FROM audit_logs WHERE created_at >= ? AND action IN ('subuser.add','subuser.update','subuser.delete','user.create','user.update','user.delete')`, since).Scan(&n)
+	return n, err
+}

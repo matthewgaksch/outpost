@@ -27,7 +27,16 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
+// Activity reports aggregate successful SSH connections without client data.
+func (s *Server) Activity() (int, int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.active, s.accepted
+}
+
 type Server struct {
+	active   int
+	accepted int64
 	cfg      *config.Config
 	db       *db.DB
 	sshCfg   *ssh.ServerConfig
@@ -388,6 +397,11 @@ func (s *Server) handleConn(netConn net.Conn) {
 	if err != nil {
 		return
 	}
+	s.mu.Lock()
+	s.active++
+	s.accepted++
+	s.mu.Unlock()
+	defer func() { s.mu.Lock(); s.active--; s.mu.Unlock() }()
 	go ssh.DiscardRequests(reqs)
 	stopWatch := make(chan struct{})
 	defer close(stopWatch)

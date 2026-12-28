@@ -144,6 +144,11 @@ export const api = {
     request<{ ok: boolean; version: string; restarting: boolean }>('/api/system/update/apply', {
       method: 'POST',
     }),
+  securityOverview: () => request<{
+    sessions: number; failed: number; api_calls: number; consoles: number;
+    local_socket: boolean; local_required: boolean; public_listener: boolean;
+    checksum: string; sftp_active?: number; sftp_total?: number; access_changes?: number;
+  }>('/api/system/security'),
   listAuditLogs: (limit = 50, offset = 0) => request<AuditLog[]>(`/api/system/audit-logs?limit=${limit}&offset=${offset}`),
   getBackupStorage: () => request<BackupStorageConfig>('/api/system/backup-storage'),
   updateBackupStorage: (cfg: Partial<BackupStorageConfig>) =>
