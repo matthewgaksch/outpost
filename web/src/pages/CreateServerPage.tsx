@@ -376,6 +376,7 @@ export function CreateServerPage({
   const cpuPresets = getCpuPresets(hostCPUs, clampedRecommended.cpuCores);
   const warnings = evaluateResourceWarnings({
     memoryMB,
+    overheadMB: isMCJava && isModLoaderVariant(variant) ? 1024 : 256,
     cpuLimit,
     gameName: gameMeta.short_name,
     recommended: rawRecommended,
@@ -833,7 +834,7 @@ export function CreateServerPage({
                           </span>
                           {(systemInfo?.allocated_memory_mb || 0) > 0 && (
                             <span className="text-neutral-400">
-                              · Allocated: {formatMB(systemInfo?.allocated_memory_mb || 0)} across{' '}
+                              · Container limits: {formatMB(systemInfo?.allocated_memory_mb || 0)} across{' '}
                               {systemInfo?.total_servers || 0} server{(systemInfo?.total_servers || 0) === 1 ? '' : 's'}
                             </span>
                           )}

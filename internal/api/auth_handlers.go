@@ -18,6 +18,7 @@ import (
 	"github.com/matthewgaksch/outpost/internal/backups"
 	"github.com/matthewgaksch/outpost/internal/config"
 	"github.com/matthewgaksch/outpost/internal/db"
+	"github.com/matthewgaksch/outpost/internal/docker"
 	"github.com/matthewgaksch/outpost/internal/models"
 	"golang.org/x/crypto/ssh"
 )
@@ -62,7 +63,8 @@ func (s *Server) handleSystemInfo(w http.ResponseWriter, r *http.Request) {
 	runningAllocatedMemoryMB := 0
 	allocatedCPUs := 0.0
 	for _, srv := range servers {
-		allocatedMemoryMB += srv.MemoryMB
+		limit := docker.ContainerMemoryMB(srv.MemoryMB, srv.MemoryOverheadMB)
+		allocatedMemoryMB += limit
 		allocatedCPUs += srv.CPULimit
 		if s.runtime != nil {
 			st := s.runtime.GetStatus(srv.ID)
@@ -70,7 +72,10 @@ func (s *Server) handleSystemInfo(w http.ResponseWriter, r *http.Request) {
 				runningCount++
 			}
 			if st == "running" || st == "starting" {
-				runningAllocatedMemoryMB += srv.MemoryMB
+				if stats := s.runtime.GetStats(srv.ID); stats != nil && stats.MemoryLimit > 0 {
+					limit = int(stats.MemoryLimit >> 20)
+				}
+				runningAllocatedMemoryMB += limit
 			}
 		}
 	}

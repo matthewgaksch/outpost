@@ -347,3 +347,11 @@ func TestMemoryAccounting(t *testing.T) {
 		})
 	}
 }
+
+func TestContainerMemoryMB(t *testing.T) {
+	for _, v := range [][3]int{{4096, 1024, 5120}, {1024, 0, 1280}, {0, 0, 1280}, {2048, 384, 2432}} {
+		if got := ContainerMemoryMB(v[0], v[1]); got != v[2] {
+			t.Errorf("got %d want %d", got, v[2])
+		}
+	}
+}

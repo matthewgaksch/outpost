@@ -167,6 +167,7 @@ export function evaluateResourceWarnings({
   recommended,
   hostMemoryMB,
   hostCPUs,
+  overheadMB = 256,
   otherAllocatedMemoryMB = 0,
 }: {
   memoryMB: number;
@@ -175,30 +176,23 @@ export function evaluateResourceWarnings({
   recommended: ResourceRecommendation;
   hostMemoryMB: number;
   hostCPUs: number;
+  overheadMB?: number;
   otherAllocatedMemoryMB?: number;
 }): ResourceWarning[] {
   const warnings: ResourceWarning[] = [];
   const safeMaxMemoryMB = getSafeHostMemoryMB(hostMemoryMB);
 
-  if (hostMemoryMB > 0) {
-    if (memoryMB > hostMemoryMB) {
-      warnings.push({
-        level: 'danger',
-        message: `Selected RAM (${formatMB(memoryMB)}) exceeds detected host/Docker RAM (${formatMB(hostMemoryMB)}).`,
-      });
-    } else if (safeMaxMemoryMB > 0 && memoryMB > safeMaxMemoryMB) {
-      warnings.push({
-        level: 'warn',
-        message: `Allocating ${formatMB(memoryMB)} of ${formatMB(hostMemoryMB)} leaves very little memory for the OS and Docker daemon (risk of OOM kills).`,
-      });
-    }
-
-    if (otherAllocatedMemoryMB > 0 && memoryMB <= hostMemoryMB && otherAllocatedMemoryMB + memoryMB > hostMemoryMB) {
-      warnings.push({
-        level: 'warn',
-        message: `Total allocated RAM across all servers (${formatMB(otherAllocatedMemoryMB + memoryMB)}) exceeds host capacity (${formatMB(hostMemoryMB)}). Avoid running all servers simultaneously.`,
-      });
-    }
+  const limit = memoryMB + overheadMB;
+  const total = otherAllocatedMemoryMB + limit;
+  if (hostMemoryMB > 0 && total > safeMaxMemoryMB) {
+    const exceeds = total > hostMemoryMB;
+    warnings.push({
+      level: exceeds ? 'danger' : 'warn',
+      message: `Container limits total ${formatMB(total)}, including ${formatMB(overheadMB)} overhead for this server. ` +
+        (exceeds
+          ? `This exceeds host capacity (${formatMB(hostMemoryMB)}). Avoid running all servers simultaneously.`
+          : `This leaves less than the recommended reserve for the host and Docker (${formatMB(hostMemoryMB - safeMaxMemoryMB)}).`),
+    });
   }
 
   if (memoryMB < recommended.memoryMB) {
