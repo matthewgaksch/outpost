@@ -52,6 +52,9 @@ func main() {
 	updaterSvc := updater.NewService(cfg, database, reg, runtimeMgr)
 	schedSvc := scheduler.NewService(database, runtimeMgr, backupMgr, updaterSvc)
 
+	if err := backupMgr.RecoverInterrupted(); err != nil {
+		log.Printf("warning: interrupted backup recovery: %v", err)
+	}
 	runtimeMgr.Reconcile(context.Background())
 	updaterSvc.Start()
 	if err := schedSvc.Start(); err != nil {

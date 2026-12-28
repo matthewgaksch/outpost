@@ -1244,6 +1244,10 @@ func (m *Manager) SendConsoleQuery(serverID, cmd string) error {
 }
 
 func (m *Manager) sendCommand(serverID, cmd string, stopOnError bool) error {
+	return m.sendCommandTo(serverID, cmd, stopOnError, "")
+}
+
+func (m *Manager) sendCommandTo(serverID, cmd string, stopOnError bool, expectedCID string) error {
 	cmd = stripConsoleNewlines(cmd)
 	if cmd == "" {
 		return nil
@@ -1257,6 +1261,10 @@ func (m *Manager) sendCommand(serverID, cmd string, stopOnError bool) error {
 	rt.mu.Lock()
 	conn := rt.attachConn
 	cid := rt.containerID
+	if expectedCID != "" && cid != expectedCID {
+		rt.mu.Unlock()
+		return errors.New("save hold container changed")
+	}
 	if conn != nil {
 		_ = conn.SetWriteDeadline(time.Now().Add(stdinWriteTimeout))
 	}
@@ -1369,11 +1377,19 @@ func (m *Manager) waitForConsole(ctx context.Context, serverID string, mark uint
 	}
 }
 
-func (m *Manager) ArmSaveResume(serverID, cmd string) {
+func (m *Manager) ArmSaveResume(serverID, cmd string) error {
 	rt := m.runtimeByID(serverID)
 	rt.mu.Lock()
-	rt.saveResume = stripConsoleNewlines(cmd)
-	rt.mu.Unlock()
+	defer rt.mu.Unlock()
+	if rt.containerID == "" {
+		return errors.New("missing container identity for save hold")
+	}
+	if err := m.db.RecordSaveResume(serverID, rt.containerID, cmd); err != nil {
+		return err
+	}
+	rt.saveResume = cmd
+	rt.saveContainer = rt.containerID
+	return nil
 }
 
 func (m *Manager) ResumeSave(serverID string) error {
@@ -1384,19 +1400,27 @@ func (m *Manager) ResumeSave(serverID string) error {
 		return nil
 	}
 	rt.mu.Lock()
-	cmd := rt.saveResume
+	cmd, cid := rt.saveResume, rt.saveContainer
+	if cmd != "" && cid != rt.containerID {
+		rt.mu.Unlock()
+		return errors.New("save hold belongs to a different container")
+	}
 	rt.mu.Unlock()
 	if cmd == "" {
 		return nil
 	}
-	if err := m.SendCommand(serverID, cmd); err != nil {
+	if err := m.sendCommandTo(serverID, cmd, false, cid); err != nil {
 		return err
 	}
 	rt.mu.Lock()
-	if rt.saveResume == cmd {
+	defer rt.mu.Unlock()
+	if rt.saveResume == cmd && rt.saveContainer == cid {
+		if err := m.db.ClearSaveResume(serverID, cid); err != nil {
+			return err
+		}
+		rt.saveContainer = ""
 		rt.saveResume = ""
 	}
-	rt.mu.Unlock()
 	return nil
 }
 
@@ -1468,6 +1492,9 @@ func (m *Manager) Reconcile(ctx context.Context) {
 				}
 			}
 			if err := m.attachAndMonitor(ctx, s, rt, drv, s.ContainerID); err == nil {
+				if err := m.recoverSave(s); err != nil {
+					log.Printf("warning: autosave recovery failed for %s: %v", s.Name, err)
+				}
 				m.updateStatus(s, rt, "running")
 				continue
 			}
@@ -1598,4 +1625,20 @@ func (m *Manager) syncProxyFloodgateKeys(proxyID string) {
 			}
 		}
 	}
+}
+
+// Only replay during startup. Reattaching mid-backup must not release an active hold.
+func (m *Manager) recoverSave(s *models.Server) error {
+	cid, cmd, err := m.db.PendingSaveResume(s.ID)
+	if err != nil || cmd == "" {
+		return err
+	}
+	if cid != s.ContainerID {
+		return m.db.ClearSaveResume(s.ID, cid)
+	}
+	rt := m.runtimeByID(s.ID)
+	rt.mu.Lock()
+	rt.saveResume, rt.saveContainer = cmd, cid
+	rt.mu.Unlock()
+	return m.ResumeSave(s.ID)
 }

@@ -22,6 +22,22 @@ import (
 )
 
 const maxRestoreBytes int64 = 64 << 30
+const tarAllowance = 256 << 20
+
+// Limit both encoded output and tar bytes, including padding and metadata.
+type budgetWriter struct {
+	dst  io.Writer
+	left int64
+}
+
+func (w *budgetWriter) Write(p []byte) (int, error) {
+	if int64(len(p)) > w.left {
+		return 0, errors.New("backup exceeds restore budget")
+	}
+	n, err := w.dst.Write(p)
+	w.left -= int64(n)
+	return n, err
+}
 
 // Test seams. Production leaves these at the defaults.
 var (
@@ -222,7 +238,7 @@ func (m *Manager) archiveBody(ctx context.Context, srv *models.Server, name, not
 	// Write the gzip aside and rename it into place only after it is closed,
 	// so a download of the final path cannot observe a partial archive.
 	partial := archivePath + ".partial"
-	size, sum, skipped, err := archiveServerDir(ctx, serverDir, partial, running && srv.Game == "velocity")
+	size, sum, skipped, err := archiveServerDir(ctx, serverDir, partial, running && srv.Game == "velocity", maxRestoreBytes)
 	if err != nil {
 		return fail(err)
 	}
@@ -379,7 +395,9 @@ func (m *Manager) flushWorld(ctx context.Context, srv *models.Server) error {
 		return nil
 	case "minecraft-java":
 		// save-on is sent by the caller after the archive returns. The hold stays armed until then.
-		m.runtime.ArmSaveResume(srv.ID, "save-on")
+		if err := m.runtime.ArmSaveResume(srv.ID, "save-on"); err != nil {
+			return fmt.Errorf("record pending save resume: %w", err)
+		}
 		mark := m.runtime.ConsoleMark(srv.ID)
 		if err := m.runtime.SendCommand(srv.ID, "save-off"); err != nil {
 			return fmt.Errorf("save-off failed: %w", err)
@@ -391,7 +409,9 @@ func (m *Manager) flushWorld(ctx context.Context, srv *models.Server) error {
 			return fmt.Errorf("minecraft did not acknowledge the save: %w", err)
 		}
 	case "minecraft-bedrock":
-		m.runtime.ArmSaveResume(srv.ID, "save resume")
+		if err := m.runtime.ArmSaveResume(srv.ID, "save resume"); err != nil {
+			return fmt.Errorf("record pending save resume: %w", err)
+		}
 		mark := m.runtime.ConsoleMark(srv.ID)
 		if err := m.runtime.SendCommand(srv.ID, "save hold"); err != nil {
 			return fmt.Errorf("save hold failed: %w", err)
@@ -724,7 +744,7 @@ func skippedSymlinksNote(paths []string) string {
 // not archived: a game or mod may create them, and following one could copy
 // data from outside the server. They are returned so the backup can record
 // what was left out, instead of failing the whole backup.
-func archiveServerDir(ctx context.Context, srcDir, destArchive string, liveVelocity bool) (int64, string, []string, error) {
+func archiveServerDir(ctx context.Context, srcDir, destArchive string, liveVelocity bool, maxBytes int64) (int64, string, []string, error) {
 	var live *velocitySnapshot
 	if liveVelocity {
 		root, err := os.OpenRoot(srcDir)
@@ -743,9 +763,10 @@ func archiveServerDir(ctx context.Context, srcDir, destArchive string, liveVeloc
 		return 0, "", nil, err
 	}
 	hasher := sha256.New()
-	mw := io.MultiWriter(f, hasher)
+	mw := &budgetWriter{io.MultiWriter(f, hasher), maxBytes}
 	gw := gzip.NewWriter(mw)
-	tw := tar.NewWriter(gw)
+	tw := tar.NewWriter(&budgetWriter{gw, maxBytes + tarAllowance})
+	remaining := maxBytes
 
 	err = filepath.Walk(srcDir, func(p string, info os.FileInfo, werr error) error {
 		if werr != nil {
@@ -776,17 +797,22 @@ func archiveServerDir(ctx context.Context, srcDir, destArchive string, liveVeloc
 		if !info.Mode().IsRegular() {
 			return nil
 		}
+		if info.Size() > remaining {
+			return errors.New("backup exceeds restore payload limit")
+		}
 		if live != nil {
+			remaining -= info.Size()
 			if err := tw.WriteHeader(hdr); err != nil {
 				return err
 			}
 			return live.copyFile(tw, rel, info)
 		}
-		snap, size, serr := snapshotRegular(p)
+		snap, size, serr := snapshotRegular(p, destArchive+".snap", remaining)
 		if serr != nil {
 			return fmt.Errorf("reading %s: %w", p, serr)
 		}
 		defer os.Remove(snap)
+		remaining -= size
 		hdr.Size = size
 		if err := tw.WriteHeader(hdr); err != nil {
 			return err
@@ -826,20 +852,20 @@ func archiveServerDir(ctx context.Context, srcDir, destArchive string, liveVeloc
 	return stat.Size(), hex.EncodeToString(hasher.Sum(nil)), skipped, nil
 }
 
-func snapshotRegular(path string) (string, int64, error) {
+func snapshotRegular(path, scratch string, remaining int64) (string, int64, error) {
 	in, err := openRegularFile(path, openTimeout)
 	if err != nil {
 		return "", 0, err
 	}
 	defer in.Close()
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".snap-*")
+	tmp, err := os.OpenFile(scratch, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
-		tmp, err = os.CreateTemp("", "outpost-snap-*")
-		if err != nil {
-			return "", 0, err
-		}
+		return "", 0, err
 	}
-	n, copyErr := io.Copy(tmp, in)
+	n, copyErr := io.Copy(tmp, io.LimitReader(in, remaining+1))
+	if n > remaining {
+		copyErr = errors.New("backup exceeds restore payload limit")
+	}
 	syncErr := tmp.Sync()
 	closeErr := tmp.Close()
 	if copyErr != nil || syncErr != nil || closeErr != nil {
@@ -897,7 +923,7 @@ func extractBackupArchive(archivePath, destDir string, maxBytes int64) error {
 	}
 	defer gw.Close()
 	// Include tar metadata in the decompression budget and validate the gzip trailer.
-	limited := &io.LimitedReader{R: gw, N: maxBytes + (256 << 20) + 1}
+	limited := &io.LimitedReader{R: gw, N: maxBytes + tarAllowance + 1}
 	tr := tar.NewReader(limited)
 	var total int64
 	for {
