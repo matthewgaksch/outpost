@@ -179,3 +179,13 @@ OUTPOST_LISTEN=127.0.0.1:8080 OUTPOST_SFTP_LISTEN=127.0.0.1:2022 ./bin/outpost
 Copyright © 2026 Matthew Gaksch. Gaksch Outpost is licensed under the [Apache License 2.0](LICENSE).
 
 Gaksch Outpost is not an official Minecraft product and is not affiliated with or endorsed by Mojang, Microsoft, Re-Logic, Pocketpair, Iron Gate, Coffee Stain, Valve, PaperMC, GeyserMC or any other project it supports. All product names and trademarks belong to their respective owners. Outpost downloads game server software from each publisher's official sources on your machine, and you are responsible for accepting each game's licence terms, such as the Minecraft EULA.
+
+### Optional history retention
+
+Audit events and schedule runs are kept indefinitely by default. After approval
+and backup, an operator can set `OUTPOST_AUDIT_RETENTION_DAYS` and
+`OUTPOST_RUN_RETENTION_DAYS` independently in the panel environment.
+Use whole days from 1 to 36500. Zero, unset or invalid values disable pruning
+for that table. Changes take effect on restart. Every five minutes the scheduler
+permanently deletes up to 500 expired records per enabled table. Runs must be
+finished and outside the window. This does not remove backup files.

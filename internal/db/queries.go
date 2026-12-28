@@ -1221,7 +1221,7 @@ func (d *DB) ListAuditLogs(limit, offset int) ([]models.AuditLog, error) {
 		 FROM audit_logs a
 		 LEFT JOIN users u ON u.id = a.user_id
 		 LEFT JOIN servers s ON s.id = a.server_id
-		 ORDER BY a.created_at DESC
+		 ORDER BY a.created_at DESC,a.id DESC
 		 LIMIT ? OFFSET ?`, limit, offset,
 	)
 	if err != nil {
