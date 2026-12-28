@@ -4,7 +4,7 @@ import { ApiError, api, setUnauthorizedHandler } from '../api.ts';
 import { copyText } from './clipboard.ts';
 import { appendUniqueById } from './lists.ts';
 import { encodeServerPropertiesMotd } from './motd.ts';
-import { clampCpuLimit, clampMemoryMB, memoryRows } from './resources.ts';
+import { evaluateResourceWarnings, clampCpuLimit, clampMemoryMB, memoryRows } from './resources.ts';
 import { httpsUrl } from './https.ts';
 import { isAllowlistedSoftwareVersion } from './versions.ts';
 
@@ -115,4 +115,12 @@ test('memory breakdown distinguishes absent counters from zero and keeps the act
     ['Anonymous RAM', 0], ['File cache', 90], ['Charged RAM', 100],
     ['Swap', undefined], ['Memory limit', 500],
   ]);
+});
+
+test('container limits include overhead and respect the host reserve', () => {
+  const input = { memoryMB: 4096, cpuLimit: 2, gameName: 'fixture', hostMemoryMB: 8192,
+    hostCPUs: 8, recommended: { memoryMB: 4096, cpuCores: 2, note: '' }, overheadMB: 1024 };
+  assert.equal(evaluateResourceWarnings({ ...input, otherAllocatedMemoryMB: 1536 }).length, 0);
+  assert.equal(evaluateResourceWarnings({ ...input, otherAllocatedMemoryMB: 2048 })[0].level, 'warn');
+  assert.equal(evaluateResourceWarnings({ ...input, otherAllocatedMemoryMB: 3328 })[0].level, 'danger');
 });

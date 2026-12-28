@@ -452,12 +452,13 @@ export function ServerSettingsTab({
 
   const hostMemoryMB = systemInfo?.host_memory_mb || 0;
   const hostCPUs = systemInfo?.host_cpus || systemInfo?.cpus || 0;
-  const otherAllocatedMemoryMB = Math.max(0, (systemInfo?.allocated_memory_mb || 0) - server.memory_mb);
+  const otherAllocatedMemoryMB = Math.max(0, (systemInfo?.allocated_memory_mb || 0) - server.memory_mb - (server.memory_overhead_mb || 256));
   const rawRecommended = getRecommendedResources(server.game, server.variant, gameMeta?.default_memory_mb);
   const clampedRecommended = getClampedRecommended(rawRecommended, hostMemoryMB, hostCPUs);
   const memPresets = getMemoryPresets(hostMemoryMB, clampedRecommended.memoryMB);
   const cpuPresets = getCpuPresets(hostCPUs, clampedRecommended.cpuCores);
   const resourceWarnings = evaluateResourceWarnings({
+    overheadMB: memoryOverheadMB || 256,
     memoryMB,
     cpuLimit,
     gameName: gameMeta?.short_name || server.game,

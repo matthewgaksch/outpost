@@ -410,6 +410,17 @@ func addPortBinding(exposed map[string]struct{}, bindings map[string][]map[strin
 	}
 }
 
+// ContainerMemoryMB includes the native allocation above the game budget.
+func ContainerMemoryMB(memory, overhead int) int {
+	if memory <= 0 {
+		memory = 1024
+	}
+	if overhead <= 0 {
+		overhead = 256
+	}
+	return memory + overhead
+}
+
 func (c *HTTPClient) CreateContainer(ctx context.Context, name, serverID string, spec games.ContainerSpec) (string, error) {
 	exposedPorts := map[string]struct{}{}
 	portBindings := map[string][]map[string]string{}
@@ -421,16 +432,7 @@ func (c *HTTPClient) CreateContainer(ctx context.Context, name, serverID string,
 		addPortBinding(exposedPorts, portBindings, spec.BindAddress, ep.Port, ep.Protocol)
 	}
 
-	memBytes := int64(spec.MemoryMB) * 1024 * 1024
-	if memBytes <= 0 {
-		memBytes = 1024 * 1024 * 1024
-	}
-	overheadMB := spec.MemoryOverheadMB
-	if overheadMB <= 0 {
-		overheadMB = 256
-	}
-	// Allow container overhead above JVM/game heap so OOM killer doesn't trip prematurely
-	memLimit := memBytes + int64(overheadMB)*1024*1024
+	memLimit := int64(ContainerMemoryMB(spec.MemoryMB, spec.MemoryOverheadMB)) * 1024 * 1024
 	nanoCPUs := int64(spec.CPULimit * 1e9)
 	if nanoCPUs <= 0 {
 		nanoCPUs = 2 * 1e9
