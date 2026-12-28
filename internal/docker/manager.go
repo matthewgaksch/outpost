@@ -73,6 +73,7 @@ type serverRuntime struct {
 	cancelStarting   context.CancelFunc
 	deleted          bool
 	saveResume       string
+	saveContainer    string
 	minecraftPlayers minecraftPlayerCache
 }
 

@@ -1586,3 +1586,23 @@ func (d *DB) UpsertPublicPage(p *models.PublicPageConfig) error {
 	}
 	return err
 }
+
+// RecordSaveResume durably arms the matching command before stopping saves.
+func (d *DB) RecordSaveResume(serverID, cid, cmd string) error {
+	_, err := d.sql.Exec(`INSERT INTO pending_save_resume(server_id,container_id,command) VALUES (?,?,?)
+ ON CONFLICT(server_id) DO UPDATE SET container_id=excluded.container_id,command=excluded.command`, serverID, cid, cmd)
+	return err
+}
+
+func (d *DB) PendingSaveResume(serverID string) (cid, cmd string, err error) {
+	err = d.sql.QueryRow("SELECT container_id,command FROM pending_save_resume WHERE server_id=?", serverID).Scan(&cid, &cmd)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = nil
+	}
+	return
+}
+
+func (d *DB) ClearSaveResume(serverID, cid string) error {
+	_, err := d.sql.Exec("DELETE FROM pending_save_resume WHERE server_id=? AND container_id=?", serverID, cid)
+	return err
+}

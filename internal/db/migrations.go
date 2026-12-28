@@ -61,6 +61,11 @@ func (d *DB) Migrate() error {
 			FOREIGN KEY (server_id) REFERENCES servers(id) ON DELETE CASCADE,
 			FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
 		);`,
+		`CREATE TABLE IF NOT EXISTS pending_save_resume (
+			server_id TEXT PRIMARY KEY REFERENCES servers(id) ON DELETE CASCADE,
+			container_id TEXT NOT NULL,
+			command TEXT NOT NULL CHECK(command IN ('save-on','save resume'))
+		);`,
 		`CREATE TABLE IF NOT EXISTS backups (
 			id TEXT PRIMARY KEY,
 			server_id TEXT NOT NULL,

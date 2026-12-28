@@ -57,10 +57,11 @@ func (s *scriptedRuntime) GetStatus(string) string {
 	return s.status
 }
 
-func (s *scriptedRuntime) ArmSaveResume(_, cmd string) {
+func (s *scriptedRuntime) ArmSaveResume(_, cmd string) error {
 	s.mu.Lock()
 	s.latch = cmd
 	s.mu.Unlock()
+	return nil
 }
 
 func (s *scriptedRuntime) ResumeSave(string) error {
@@ -1113,5 +1114,86 @@ func TestVelocitySnapshotRejectsChangedFiles(t *testing.T) {
 	}
 	if err := snapshot.verify(context.Background()); err == nil {
 		t.Fatal("accepted a modified configuration")
+	}
+}
+
+func TestInterruptedBackupRecovery(t *testing.T) {
+	cfg, database, srv, _, mgr := newScriptedStack(t, "minecraft-java", "offline")
+	b, err := mgr.Create(t.Context(), srv, "test", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = database.UpdateBackupResult(b.ID, "creating", 0, ""); err != nil {
+		t.Fatal(err)
+	}
+	unrelated := filepath.Join(cfg.ServerDataDir(srv.ID), ".snap-user")
+	for _, p := range []string{b.FilePath + ".partial", b.FilePath + ".partial.snap", unrelated} {
+		if err = os.WriteFile(p, []byte("stub"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range 2 {
+		if err = mgr.RecoverInterrupted(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if backupStatus(t, database, srv.ID) != "failed" {
+		t.Fatal("job still creating")
+	}
+	for _, p := range []string{b.FilePath + ".partial", b.FilePath + ".partial.snap"} {
+		if _, err = os.Stat(p); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("unexpected scratch state: %v", err)
+		}
+	}
+	for _, p := range []string{b.FilePath, unrelated} {
+		if _, err = os.Stat(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestArchiveBudgets(t *testing.T) {
+	src := t.TempDir()
+	dest := filepath.Join(t.TempDir(), "backup")
+	for _, tc := range []struct {
+		size  int
+		limit int64
+		want  string
+	}{{1025, 1024, "payload"}, {1, 8, "budget"}, {1024, 1024, ""}} {
+		if err := os.WriteFile(filepath.Join(src, "data"), make([]byte, tc.size), 0600); err != nil {
+			t.Fatal(err)
+		}
+		_, _, _, err := archiveServerDir(t.Context(), src, dest, false, tc.limit)
+		if tc.want != "" {
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("want %s, got %v", tc.want, err)
+			}
+			if _, err = os.Stat(dest); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("partial archive left %v", err)
+			}
+		} else if err != nil {
+			t.Fatal(err)
+		} else if err = extractBackupArchive(dest, t.TempDir(), tc.limit); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestOversizedBackupPreservesRecoveryPoint(t *testing.T) {
+	cfg, database, srv, _, mgr := newScriptedStack(t, "minecraft-java", "offline")
+	srv.MaxBackups = 1
+	b, err := mgr.Create(t.Context(), srv, "good", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Sparse file, rejected by stat before reading its contents.
+	if err = os.Truncate(filepath.Join(cfg.ServerDataDir(srv.ID), "world.dat"), maxRestoreBytes+1); err != nil {
+		t.Skipf("sparse file unavailable: %v", err)
+	}
+	if _, err = mgr.Create(t.Context(), srv, "large", ""); err == nil || !strings.Contains(err.Error(), "payload") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if old, err := database.GetBackup(b.ID); err != nil || old.Status != "ready" {
+		t.Fatalf("previous recovery point lost: %v", err)
 	}
 }

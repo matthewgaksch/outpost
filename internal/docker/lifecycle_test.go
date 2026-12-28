@@ -118,8 +118,19 @@ func TestContainerRunningFindsNamedAndStoredContainers(t *testing.T) {
 }
 
 func TestResumeSaveKeepsLatchUntilWriteSucceeds(t *testing.T) {
-	mgr, _, _ := newTestManager(t)
-	mgr.ArmSaveResume("srv", "save-on")
+	mgr, database, _ := newTestManager(t)
+	if err := database.CreateUser(&models.User{ID: "u", Username: "tester", Email: "t@example.test", PasswordHash: "x", Role: models.RoleAdmin}); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"srv", "s2"} {
+		if err := database.CreateServer(&models.Server{ID: id, ShortID: id, Game: "minecraft-java", OwnerID: "u", Name: id, Port: 25565 + len(id)}); err != nil {
+			t.Fatal(err)
+		}
+		mgr.runtimeByID(id).containerID = "cid-" + id
+	}
+	if err := mgr.ArmSaveResume("srv", "save-on"); err != nil {
+		t.Fatal(err)
+	}
 	if err := mgr.ResumeSave("srv"); err == nil {
 		t.Fatal("expected resume to fail while the console is detached")
 	}
@@ -127,12 +138,22 @@ func TestResumeSaveKeepsLatchUntilWriteSucceeds(t *testing.T) {
 		t.Fatal("failed resume cleared the latch")
 	}
 
-	mgr.ArmSaveResume("s2", "save resume")
+	if err := mgr.ArmSaveResume("s2", "save resume"); err != nil {
+		t.Fatal(err)
+	}
 	mgr.resumeAllSaves()
 	if err := mgr.ResumeSave("s2"); err == nil {
 		t.Fatal("shutdown resume cleared the latch without writing the command")
 	}
 
+	// A new manager has no in-memory latch after a crash.
+	mgr = NewManager(mgr.cfg, database, NewMockEngine(), games.NewRegistry())
+	if err := mgr.recoverSave(&models.Server{ID: "s2", ContainerID: "replacement"}); err != nil {
+		t.Fatal(err)
+	}
+	if cid, _, err := database.PendingSaveResume("s2"); err != nil || cid != "" {
+		t.Fatalf("stale resume %q %v", cid, err)
+	}
 	client, server := net.Pipe()
 	t.Cleanup(func() {
 		_ = client.Close()
@@ -145,9 +166,13 @@ func TestResumeSaveKeepsLatchUntilWriteSucceeds(t *testing.T) {
 	rt := mgr.runtimeByID("srv")
 	rt.mu.Lock()
 	rt.attachConn = client
+	rt.containerID = "cid-srv"
 	rt.mu.Unlock()
-	if err := mgr.ResumeSave("srv"); err != nil {
+	if err := mgr.recoverSave(&models.Server{ID: "srv", ContainerID: "cid-srv"}); err != nil {
 		t.Fatalf("resume write: %v", err)
+	}
+	if cid, _, err := database.PendingSaveResume("srv"); err != nil || cid != "" {
+		t.Fatalf("resume still pending %q %v", cid, err)
 	}
 	if err := mgr.ResumeSave("srv"); err != nil {
 		t.Fatalf("empty latch should be a no-op, got %v", err)

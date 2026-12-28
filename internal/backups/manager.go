@@ -24,7 +24,7 @@ var ErrBackupPublishing = errors.New("backup is still being uploaded; try again 
 type gameRuntime interface {
 	WithServerLock(serverID string, fn func() error) error
 	GetStatus(serverID string) string
-	ArmSaveResume(serverID, cmd string)
+	ArmSaveResume(serverID, cmd string) error
 	ResumeSave(serverID string) error
 	ConsoleMark(serverID string) uint64
 	SendCommand(serverID, cmd string) error
