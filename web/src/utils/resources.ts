@@ -1,3 +1,15 @@
+import type { ContainerStats } from '../types';
+
+export function memoryRows(stats: ContainerStats) {
+  return [
+    ['Anonymous RAM', stats.memory_anon_bytes],
+    ['File cache', stats.memory_file_bytes],
+    ['Charged RAM', stats.memory_charged_bytes],
+    ['Swap', stats.memory_swap_bytes],
+    ['Memory limit', stats.memory_limit || undefined],
+  ] as const;
+}
+
 export interface ResourceRecommendation {
   memoryMB: number;
   cpuCores: number;

@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { formatBytes } from '../../api';
+import { memoryRows } from '../../utils/resources';
 import { copyText } from '../../utils/clipboard';
 import type { ContainerStats, PowerRequestOptions, Server, SystemInfo } from '../../types';
 import { ConfirmModal, Modal, SparklineChart } from '../ui';
@@ -423,12 +424,29 @@ export function ConsoleTab({
         />
 
         <SparklineChart
-          label={`Memory (${server.memory_mb} MB)`}
+          label="Working set"
           valueText={stats ? formatBytes(stats.memory_bytes) : '0 B'}
           data={memHistory}
-          max={server.memory_mb * 1024 * 1024}
+          max={stats?.memory_limit || server.memory_mb * 1024 * 1024}
           color="#e4e4e7"
         />
+
+        {stats && (
+          <details className="bg-[#18181b] border border-white/[0.08] rounded-xl p-3.5 text-xs">
+            <summary className="cursor-pointer font-medium text-neutral-200">Memory breakdown</summary>
+            <dl className="mt-3 space-y-2">
+              {memoryRows(stats).map(([label, value]) => (
+                <div key={label} className="flex flex-wrap justify-between gap-1">
+                  <dt className="text-neutral-400">{label}</dt>
+                  <dd className="tabular-nums text-white">{value == null ? 'Unavailable' : formatBytes(value)}</dd>
+                </div>
+              ))}
+            </dl>
+            <p className="mt-3 text-neutral-400 leading-relaxed">
+              The working set includes active cache. Charged RAM also includes inactive cache and kernel memory.
+            </p>
+          </details>
+        )}
 
         <div className="bg-[#18181b] border border-white/[0.08] rounded-xl p-3.5 grid grid-cols-2 gap-3 text-xs">
           <div>

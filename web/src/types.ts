@@ -134,6 +134,10 @@ export interface ContainerStats {
   cpu_percent: number;
   memory_bytes: number;
   memory_limit: number;
+  memory_charged_bytes?: number;
+  memory_anon_bytes?: number;
+  memory_file_bytes?: number;
+  memory_swap_bytes?: number;
   net_rx_bytes: number;
   net_tx_bytes: number;
   timestamp: string;
