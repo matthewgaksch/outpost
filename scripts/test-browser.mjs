@@ -181,6 +181,25 @@ try {
     await until(() => evalUI('window.auditSockets.length >= 2 && window.auditSockets.at(-1).readyState === 1'), 'reopened console socket');
     await until(() => text('Live'), 'live console badge after reconnect');
   });
+  await check('Memory breakdown renders streamed zero and unavailable counters separately', async () => {
+    const stats = {
+      cpu_percent: 1, memory_bytes: 1048576, memory_limit: 2147483648,
+      memory_anon_bytes: 0, memory_file_bytes: 3145728, memory_charged_bytes: 4194304,
+      net_rx_bytes: 0, net_tx_bytes: 0,
+    };
+    await evalUI(`window.auditSockets.at(-1).dispatchEvent(new MessageEvent('message', {
+      data: JSON.stringify({type: 'stats', stats: ${JSON.stringify(stats)}})
+    }))`);
+    await until(() => text('Memory breakdown'), 'memory disclosure');
+    await evalUI(`Array.from(document.querySelectorAll('summary')).find(el => el.textContent === 'Memory breakdown').click()`);
+    const rows = await evalUI(`Object.fromEntries(Array.from(document.querySelectorAll('details[open] dt'),
+      el => [el.textContent, el.nextElementSibling.textContent]))`);
+    assert.equal(rows['Anonymous RAM'], '0 B');
+    assert.equal(rows['File cache'], '3.0 MB');
+    assert.equal(rows['Charged RAM'], '4.0 MB');
+    assert.equal(rows.Swap, 'Unavailable');
+    assert.equal(rows['Memory limit'], '2.0 GB');
+  });
   await check('Clipboard copy and permission denial', async () => {
     const permission = {name:'clipboard-write',allowWithoutSanitization:true};
     await browser.send('Browser.setPermission',{origin:base,permission,setting:'granted'});
